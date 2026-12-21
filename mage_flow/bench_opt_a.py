@@ -72,6 +72,72 @@ def smoke(opt_b=False):
 def benchmark(args):
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type=args.backend)
     transformer = pipe.model.transformer
+    screening_test = args.opt_screen or args.opt_ab_screen
+    if screening_test:
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from transformers import CompileConfig
+        from mage_flow.profile_screening import checked
+        enc = pipe.model.txt_enc
+        hf = enc.hf_module
+        compile_config = CompileConfig(fullgraph=True, dynamic=False, backend="inductor",
+                                       mode=None, options={"triton.cudagraphs": False})
+        original_screen = enc.screen_text
+        original_generate = hf.generate
+        baseline_verdicts = {}
+        baseline_tokens = {}
+        compile_requests = [0]
+        original_get_compiled = hf.get_compiled_call
+
+        def get_compiled(*a, **kw):
+            compile_requests[0] += 1
+            return original_get_compiled(*a, **kw)
+
+        @contextmanager
+        def screen_context(mode, capture):
+            def screened(prompt, *a, **kw):
+                had_cache = hasattr(hf, "_cache")
+                previous_cache = getattr(hf, "_cache", None)
+                tokens = None
+                before = torch.cuda.memory_allocated()
+
+                def generate(*ga, **gkw):
+                    nonlocal tokens
+                    if mode:
+                        gkw.update(cache_implementation="static", disable_compile=False,
+                                   compile_config=compile_config)
+                    out = original_generate(*ga, **gkw)
+                    if capture:
+                        seq = out if isinstance(out, torch.Tensor) else out.sequences
+                        tokens = seq.detach().cpu()
+                    return out
+
+                try:
+                    with patch.object(hf, "generate", generate), patch.object(hf, "get_compiled_call", get_compiled):
+                        verdict = original_screen(prompt, *a, **kw)
+                    signature = checked(verdict)
+                    if not mode:
+                        baseline_verdicts.setdefault(prompt, signature)
+                        if capture:
+                            baseline_tokens[prompt] = tokens
+                    assert signature == baseline_verdicts[prompt], "Screening verdict changed"
+                    if mode and capture:
+                        assert tokens is not None and baseline_tokens[prompt] is not None
+                        assert torch.equal(tokens, baseline_tokens[prompt]), "Screening tokens changed"
+                    return verdict
+                finally:
+                    if mode:
+                        # Release the experimental request cache before DiT/VAE.
+                        if had_cache:
+                            hf._cache = previous_cache
+                        elif hasattr(hf, "_cache"):
+                            del hf._cache
+                    if capture:
+                        print("screening mode", mode, "cache released; allocated delta MiB:",
+                              (torch.cuda.memory_allocated()-before)/2**20, flush=True)
+
+            with patch.object(enc, "screen_text", screened):
+                yield
     prompts = ["A mountain lake reflecting a clear blue sky"]
     heights, widths = [args.size], [args.size]
     if args.mixed:
@@ -82,8 +148,8 @@ def benchmark(args):
               seeds=list(range(42, 42 + len(prompts))), batch_cfg=not args.separate_cfg)
 
     def run(mode, capture=False):
-        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b else str(mode)
-        os.environ["MAGE_FLOW_OPT_B"] = str(mode) if args.opt_b or args.opt_ab else "0"
+        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_screen else str(mode)
+        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_screen else str(mode) if args.opt_b or args.opt_ab or args.opt_ab_screen else "0"
         events, outputs = [], []
 
         def pre(_m, _inp):
@@ -103,33 +169,73 @@ def benchmark(args):
             before = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
             t0 = time.perf_counter()
-            images = pipe.generate(prompts, **kw)
+            if screening_test:
+                with screen_context(mode, capture):
+                    images = pipe.generate(prompts, **kw)
+            else:
+                images = pipe.generate(prompts, **kw)
             torch.cuda.synchronize()
             elapsed = 1000 * (time.perf_counter() - t0)
             peak = torch.cuda.max_memory_allocated()
             assert events, "No transformer calls observed"
             dit = sum(s.elapsed_time(e) for s, e in events)
-            return (elapsed, dit, peak / 2**20, (peak-before) / 2**20), images, outputs
+            metrics = (elapsed, dit, peak / 2**20, (peak-before) / 2**20)
+            if screening_test:
+                metrics += (torch.cuda.max_memory_reserved() / 2**20,)
+            return metrics, images, outputs
         finally:
             h1.remove()
             h2.remove()
 
-    for mode in (0, 1):
-        for _ in range(args.warmup):
-            run(mode)
     results = {0: [], 1: []}
-    for i in range(args.repeats):
-        for mode in ((0, 1) if i % 2 == 0 else (1, 0)):
-            m, _, _ = run(mode)
-            results[mode].append(m)
-            print(f"mode={mode} end_to_end_ms={m[0]:.3f} dit_ms={m[1]:.3f} "
-                  f"peak_MiB={m[2]:.1f} delta_MiB={m[3]:.1f}", flush=True)
+
+    def record(mode):
+        m, _, _ = run(mode)
+        results[mode].append(m)
+        extra = f" reserved_peak_MiB={m[4]:.1f}" if screening_test else ""
+        print(f"mode={mode} end_to_end_ms={m[0]:.3f} dit_ms={m[1]:.3f} "
+              f"peak_MiB={m[2]:.1f} delta_MiB={m[3]:.1f}" + extra, flush=True)
+
+    if screening_test:
+        # Baseline first so compiled static cache and allocator do not contaminate
+        # its memory measurements. Cold correctness/compile run is not timed.
+        _, images_a, states_a = run(0, capture=True)
+        for _ in range(args.warmup):
+            run(0)
+        for _ in range(args.repeats):
+            record(0)
+        print("Starting compiled screening correctness/compile run", flush=True)
+        t0 = time.perf_counter()
+        run(1, capture=True)
+        print("cold validation run ms:", (time.perf_counter()-t0)*1000,
+              "compiled call requests:", compile_requests[0], flush=True)
+        assert compile_requests[0] > 0, "HF did not activate compilation"
+        for _ in range(args.warmup):
+            run(1)
+        for _ in range(args.repeats):
+            record(1)
+        _, images_b, states_b = run(1, capture=True)
+        print("compiled screening token and verdict equality: True", flush=True)
+        print("peak allocated delta MiB:",
+              max(m[2] for m in results[1])-max(m[2] for m in results[0]),
+              "peak reserved delta MiB:",
+              max(m[4] for m in results[1])-max(m[4] for m in results[0]), flush=True)
+        from torch._dynamo.utils import counters
+        print("Dynamo graph stats:", dict(counters["stats"]), flush=True)
+    else:
+        for mode in (0, 1):
+            for _ in range(args.warmup):
+                run(mode)
+        for i in range(args.repeats):
+            for mode in ((0, 1) if i % 2 == 0 else (1, 0)):
+                record(mode)
+        _, images_a, states_a = run(0, capture=True)
+        _, images_b, states_b = run(1, capture=True)
     med = {k: [statistics.median(col) for col in zip(*v)] for k, v in results.items()}
-    print("median [end_to_end_ms, dit_ms, peak_MiB, delta_MiB]", med)
+    print("median [end_to_end_ms, dit_ms, peak_MiB, delta_MiB" +
+          (", reserved_peak_MiB]" if screening_test else "]"), med)
     print("speedup end-to-end/DiT:", med[0][0]/med[1][0], med[0][1]/med[1][1])
 
-    _, images_a, states_a = run(0, capture=True)
-    _, images_b, states_b = run(1, capture=True)
     assert len(states_a) == len(states_b)
     exact = True
     for i, (a, b) in enumerate(zip(states_a, states_b)):
@@ -146,8 +252,8 @@ def benchmark(args):
               "mae", np.abs(aa-bb).mean(), "psnr", float("inf") if mse == 0 else
               10 * np.log10(255**2 / mse))
 
-    if args.opt_ab:
-        assert exact, "Cumulative A+B comparison is not bitwise exact"
+    if args.opt_ab or screening_test:
+        assert exact, "Optimized comparison is not bitwise exact"
 
     if args.profile_stages:
         # Separately synchronize stage boundaries for diagnostic wall times.
@@ -205,6 +311,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
+    group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
+    group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
@@ -220,7 +328,11 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    print("comparison:", "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
-    smoke(args.opt_b or args.opt_ab)
+    if (args.opt_screen or args.opt_ab_screen) and (args.backend != "sdpa" or args.profile_stages):
+        parser.error("Experimental screening comparison requires SDPA and no stage profiling")
+    print("comparison:", "A+B vs A+B+screening" if args.opt_screen else
+          "original vs A+B+screening" if args.opt_ab_screen else
+          "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
+    smoke(args.opt_b or args.opt_ab or args.opt_screen or args.opt_ab_screen)
     if args.model:
         benchmark(args)
