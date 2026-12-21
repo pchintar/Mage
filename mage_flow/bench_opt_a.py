@@ -80,18 +80,15 @@ def benchmark(args):
         from mage_flow.profile_screening import checked
         enc = pipe.model.txt_enc
         hf = enc.hf_module
-        if args.hybrid_screen:
-            assert hf.config.text_config._attn_implementation == "flash_attention_2", (
-                "Hybrid requires an actual FA2 baseline; unset VF_HF_ATTN_IMPL")
-            print("Hybrid: FA2 baseline; candidate uses SDPA only during screening", flush=True)
-
-        def set_screen_impl(impl):
-            hf.set_attn_implementation(impl)
-            assert hf.config.text_config._attn_implementation == impl, (
-                "Qwen text attention backend did not switch to " + impl)
-
-        compile_config = CompileConfig(fullgraph=True, dynamic=False, backend="inductor",
-                                       mode=None, options={"triton.cudagraphs": False})
+        expected_impl = {"flash2": "flash_attention_2", "sdpa": "sdpa"}[args.backend]
+        assert hf.config.text_config._attn_implementation == expected_impl, (
+            "Unexpected Qwen text backend; unset VF_HF_ATTN_IMPL")
+        # Transformers 5.5 explicitly requires graph breaks for FA2 + StaticCache.
+        compile_config = CompileConfig(fullgraph=args.backend != "flash2", dynamic=False,
+                                       backend="inductor", mode=None,
+                                       options={"triton.cudagraphs": False})
+        compile_screen = True
+        print("Screening backend:", expected_impl, "fullgraph:", compile_config.fullgraph, flush=True)
         original_screen = enc.screen_text
         original_generate = hf.generate
         baseline_verdicts = {}
@@ -134,8 +131,8 @@ def benchmark(args):
                 def generate(*ga, **gkw):
                     nonlocal tokens
                     if mode:
-                        gkw.update(cache_implementation="static", disable_compile=False,
-                                   compile_config=compile_config)
+                        gkw.update(cache_implementation="static", disable_compile=not compile_screen,
+                                   compile_config=compile_config if compile_screen else None)
                     out = original_generate(*ga, **gkw)
                     if capture:
                         seq = out if isinstance(out, torch.Tensor) else out.sequences
@@ -144,11 +141,6 @@ def benchmark(args):
 
                 try:
                     with ExitStack() as stack:
-                        if mode and args.hybrid_screen:
-                            # Restore FA2 even on screening failure; no changes to
-                            # prompt conditioning, DiT, policy, or decoding rules.
-                            stack.callback(set_screen_impl, "flash_attention_2")
-                            set_screen_impl("sdpa")
                         stack.enter_context(patch.object(hf, "generate", generate))
                         stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
@@ -260,12 +252,28 @@ def benchmark(args):
             run(0)
         for _ in range(args.repeats):
             record(0)
+        if args.backend == "flash2":
+            print("Checking eager FA2 static-cache correctness before compilation", flush=True)
+            compile_screen = False
+            try:
+                _, probe_images, probe_states = run(1, capture=True)
+                assert len(probe_states) == len(states_a)
+                assert all(torch.equal(a, b) for a, b in zip(states_a, probe_states))
+                assert len(probe_images) == len(images_a)
+                assert all(np.array_equal(np.asarray(a), np.asarray(b))
+                           for a, b in zip(images_a, probe_images))
+                print("Eager FA2 static-cache correctness passed", flush=True)
+            finally:
+                compile_screen = True
+        from torch._dynamo.utils import counters
+        graphs_before = counters["stats"]["unique_graphs"]
         print("Starting compiled screening correctness/compile run", flush=True)
         t0 = time.perf_counter()
         run(1, capture=True)
         print("cold validation run ms:", (time.perf_counter()-t0)*1000,
               "compiled call requests:", compile_requests[0], flush=True)
         assert compile_requests[0] > 0, "HF did not activate compilation"
+        assert counters["stats"]["unique_graphs"] > graphs_before, "No new Dynamo graphs observed"
         for _ in range(args.warmup):
             run(1)
         for _ in range(args.repeats):
@@ -276,8 +284,10 @@ def benchmark(args):
               max(m[2] for m in results[1])-max(m[2] for m in results[0]),
               "peak reserved delta MiB:",
               max(m[4] for m in results[1])-max(m[4] for m in results[0]), flush=True)
-        from torch._dynamo.utils import counters
         print("Dynamo graph stats:", dict(counters["stats"]), flush=True)
+        if args.backend == "flash2":
+            print("Dynamo graph breaks:", sum(counters["graph_break"].values()),
+                  "unique reasons:", len(counters["graph_break"]), flush=True)
         if args.unmark_cache_addresses:
             print("Suppressed cache-only static-address marks:", suppressed_marks[0], flush=True)
     else:
@@ -371,7 +381,6 @@ if __name__ == "__main__":
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
     group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
-    parser.add_argument("--hybrid-screen", action="store_true", help="With --backend flash2 --opt-ab-screen, compile SDPA only during screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -393,10 +402,8 @@ if __name__ == "__main__":
         parser.error("--release-cache-storage requires --unmark-cache-addresses")
     if args.unmark_cache_addresses and not (args.opt_screen or args.opt_ab_screen):
         parser.error("--unmark-cache-addresses requires a compiled screening comparison")
-    if args.hybrid_screen and not (args.opt_ab_screen and args.backend == "flash2"):
-        parser.error("--hybrid-screen requires --opt-ab-screen --backend flash2")
-    if (args.opt_screen or args.opt_ab_screen) and ((args.backend != "sdpa" and not args.hybrid_screen) or args.profile_stages):
-        parser.error("Compiled screening requires SDPA, or explicit --hybrid-screen, and no stage profiling")
+    if (args.opt_screen or args.opt_ab_screen) and (args.backend not in ("sdpa", "flash2") or args.profile_stages):
+        parser.error("Compiled screening requires SDPA or FA2 and no stage profiling")
     print("comparison:", "A+B vs A+B+screening" if args.opt_screen else
           "original vs A+B+screening" if args.opt_ab_screen else
           "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
