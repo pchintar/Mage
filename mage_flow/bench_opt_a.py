@@ -27,7 +27,8 @@ def error(a, b):
 
 
 @torch.no_grad()
-def smoke():
+def smoke(opt_b=False):
+    os.environ['MAGE_FLOW_OPT_B'] = '0'
     torch.manual_seed(42)
     params = MageFlowParams(in_channels=128, out_channels=128, context_in_dim=256,
                             hidden_size=128, num_heads=2, depth=2,
@@ -53,6 +54,15 @@ def smoke():
         assert layout.txt_dest_indices.tolist() == [j for j, _, s in dest if s == "text"]
         assert layout.img_dest_indices.tolist() == [j for j, _, s in dest if s == "image"]
         a, b = model(**kw), model(**kw, packed_layout=layout)
+        if opt_b:
+            os.environ["MAGE_FLOW_OPT_B"] = "1"
+            try:
+                c = model(**kw, packed_layout=layout)
+            finally:
+                os.environ["MAGE_FLOW_OPT_B"] = "0"
+            bm = error(b, c)
+            print("smoke B", il, tl, bm, flush=True)
+            assert bm["finite"] and bm["exact"], "Non-exact fused modulation smoke"
         metrics = error(a, b)
         print("smoke", il, tl, metrics, flush=True)
         assert metrics["finite"] and metrics["exact"], "Non-exact smoke result"
@@ -72,7 +82,8 @@ def benchmark(args):
               seeds=list(range(42, 42 + len(prompts))), batch_cfg=not args.separate_cfg)
 
     def run(mode, capture=False):
-        os.environ["MAGE_FLOW_OPT_A"] = str(mode)
+        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b else str(mode)
+        os.environ["MAGE_FLOW_OPT_B"] = str(mode) if args.opt_b else "0"
         events, outputs = [], []
 
         def pre(_m, _inp):
@@ -134,6 +145,7 @@ def benchmark(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=None, help="HF checkpoint or local directory")
+    parser.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
@@ -148,6 +160,7 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    smoke()
+    print("comparison:", "A vs A+B" if args.opt_b else "baseline vs A")
+    smoke(args.opt_b)
     if args.model:
         benchmark(args)
