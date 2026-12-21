@@ -121,9 +121,9 @@ def benchmark(args):
 
     def run(mode, capture=False):
         os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_c or args.opt_d else str(mode)
-        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c or args.opt_d else str(mode) if args.opt_b or args.opt_ab else "0"
+        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c or args.opt_d else str(mode) if args.opt_b or args.opt_ab or args.opt_abd else "0"
         os.environ["MAGE_FLOW_OPT_C"] = str(mode) if args.opt_c else "0"
-        os.environ["MAGE_FLOW_OPT_D"] = str(mode) if args.opt_d else "0"
+        os.environ["MAGE_FLOW_OPT_D"] = str(mode) if args.opt_d or args.opt_abd else "0"
         events, outputs = [], []
 
         def pre(_m, _inp):
@@ -171,15 +171,23 @@ def benchmark(args):
     _, images_a, states_a = run(0, capture=True)
     _, images_b, states_b = run(1, capture=True)
     assert len(states_a) == len(states_b)
+    exact = True
     for i, (a, b) in enumerate(zip(states_a, states_b)):
-        print("denoise transformer call", i, error(a, b))
+        metrics = error(a, b)
+        exact = exact and metrics["exact"] and metrics["finite"]
+        print("denoise transformer call", i, metrics)
+    assert len(images_a) == len(images_b) == len(prompts)
     for i, (a, b) in enumerate(zip(images_a, images_b)):
         aa = np.asarray(a).astype(np.float64)
         bb = np.asarray(b).astype(np.float64)
+        exact = exact and bool(np.array_equal(aa, bb))
         mse = np.mean((aa - bb) ** 2)
         print("image", i, "exact", bool(np.array_equal(aa, bb)),
               "mae", np.abs(aa-bb).mean(), "psnr", float("inf") if mse == 0 else
               10 * np.log10(255**2 / mse))
+
+    if args.opt_abd:
+        assert exact, "Cumulative A+B+D comparison is not bitwise exact"
 
     if args.profile_stages:
         # Separately synchronize stage boundaries for diagnostic wall times.
@@ -238,6 +246,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
     group.add_argument("--opt-c", action="store_true", help="Compare A+B vs A+B+C (packed QKV)")
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
+    group.add_argument("--opt-abd", action="store_true", help="Compare original vs A+B+D directly (SDPA only)")
     group.add_argument("--opt-d", action="store_true", help="Compare A+B vs A+B+D (cached SDPA host boundaries)")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
@@ -254,9 +263,9 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    if args.opt_d and args.backend != "sdpa":
-        parser.error("--opt-d is specific to the SDPA backend")
-    print("comparison:", "A+B vs A+B+D" if args.opt_d else "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
-    smoke(args.opt_b or args.opt_ab, args.opt_c, args.opt_d)
+    if (args.opt_d or args.opt_abd) and args.backend != "sdpa":
+        parser.error("--opt-d and --opt-abd are specific to the SDPA backend")
+    print("comparison:", "original vs A+B+D" if args.opt_abd else "A+B vs A+B+D" if args.opt_d else "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
+    smoke(args.opt_b or args.opt_ab or args.opt_abd, args.opt_c, args.opt_d or args.opt_abd)
     if args.model:
         benchmark(args)
