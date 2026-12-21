@@ -235,9 +235,16 @@ def model_forward(
 
     if cache_position is None:
         past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-        cache_position = torch.arange(
-            past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
-        )
+        if isinstance(past_seen_tokens, torch.Tensor):
+            # StaticCache reports its length as a device tensor. Keep it on-device:
+            # arange(tensor, tensor) is unsupported and .item() breaks graph capture.
+            cache_position = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device,
+                                          dtype=torch.long) + past_seen_tokens.to(
+                                              device=inputs_embeds.device, dtype=torch.long)
+        else:
+            cache_position = torch.arange(
+                past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
+            )
 
     # the hard coded `3` is for temporal, height and width.
     if position_ids is None:
