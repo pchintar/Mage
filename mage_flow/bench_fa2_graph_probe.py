@@ -18,54 +18,65 @@ def main():
     length = torch.tensor([2929], device=device, dtype=torch.int32)
     scale = hd ** -0.5
 
-    def native():
-        return flash_attn_with_kvcache(q, kcache, vcache, k=k, v=v,
-                                      cache_seqlens=length, causal=True,
-                                      softmax_scale=scale)
-
     print("GPU:", torch.cuda.get_device_name(), "FA2 BF16 single-token GQA")
-    # Initialize CUDA library state before capture, on a side stream.
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            native()
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_out = native()
-    torch.cuda.synchronize()
+    print("Match FA2's head_dim=128 split-K block geometry using 128-token buckets")
+    lengths = (16, 127, 128, 1023, 1024, 1050, 2929, 2930, 2943,
+               2944, 2955, 3071, 3072, 3100)
+    groups = {}
+    for n in lengths:
+        bucket = ((n + 1 + 127) // 128) * 128
+        groups.setdefault(bucket, []).append(n)
     all_exact = True
-    for n in (16, 1024, 2929, 2930, 2955, 3100):
-        for seed in range(3):
-            q.normal_()
-            k.normal_()
-            v.normal_()
-            length.fill_(n)
-            # Random unused cache entries deliberately remain present. Only the
-            # prefix and appended token may affect the result.
-            ref_k = torch.cat((original_k[:, :n], k), dim=1)
-            ref_v = torch.cat((original_v[:, :n], v), dim=1)
-            ref = flash_attn_func(q, ref_k, ref_v, causal=True, softmax_scale=scale)
-            kcache.copy_(original_k)
-            vcache.copy_(original_v)
-            eager = native()
-            kcache.copy_(original_k)
-            vcache.copy_(original_v)
-            graph.replay()
-            torch.cuda.synchronize()
-            eager_exact = torch.equal(ref, eager)
-            graph_exact = torch.equal(eager, graph_out)
-            cache_exact = (torch.equal(kcache[:, :n+1], ref_k)
-                           and torch.equal(vcache[:, :n+1], ref_v)
-                           and torch.equal(kcache[:, n+1:], original_k[:, n+1:])
-                           and torch.equal(vcache[:, n+1:], original_v[:, n+1:]))
-            all_exact &= eager_exact and graph_exact and cache_exact
-            print("len", n, "trial", seed, "dense/native exact:", eager_exact,
-                  "native/graph exact:", graph_exact, "cache exact:", cache_exact,
-                  "max_abs:", (ref.float()-eager.float()).abs().max().item(), flush=True)
+    for bucket, ns in groups.items():
+        # Dense FA2 chooses partitions based on ceil(actual length / 128).
+        # Native FA2 uses allocated sequence extent; match that block count.
+        kc, vc = kcache[:, :bucket], vcache[:, :bucket]
+        length.fill_(ns[0])
+
+        def native():
+            return flash_attn_with_kvcache(q, kc, vc, k=k, v=v,
+                                          cache_seqlens=length, causal=True,
+                                          softmax_scale=scale)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                native()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = native()
+        torch.cuda.synchronize()
+        for n in ns:
+            for seed in range(3):
+                q.normal_()
+                k.normal_()
+                v.normal_()
+                length.fill_(n)
+                ref_k = torch.cat((original_k[:, :n], k), dim=1)
+                ref_v = torch.cat((original_v[:, :n], v), dim=1)
+                ref = flash_attn_func(q, ref_k, ref_v, causal=True, softmax_scale=scale)
+                kcache.copy_(original_k)
+                vcache.copy_(original_v)
+                eager = native()
+                kcache.copy_(original_k)
+                vcache.copy_(original_v)
+                graph.replay()
+                torch.cuda.synchronize()
+                eager_exact = torch.equal(ref, eager)
+                graph_exact = torch.equal(eager, graph_out)
+                cache_exact = (torch.equal(kcache[:, :n+1], ref_k)
+                               and torch.equal(vcache[:, :n+1], ref_v)
+                               and torch.equal(kcache[:, n+1:], original_k[:, n+1:])
+                               and torch.equal(vcache[:, n+1:], original_v[:, n+1:]))
+                all_exact &= eager_exact and graph_exact and cache_exact
+                print("len", n, "bucket", bucket, "trial", seed,
+                      "dense/native exact:", eager_exact, "native/graph exact:", graph_exact,
+                      "cache exact:", cache_exact,
+                      "max_abs:", (ref.float()-eager.float()).abs().max().item(), flush=True)
+        del graph_out, graph
     print("all exact:", all_exact, flush=True)
     assert all_exact, "Native cache/graph probe is not bitwise equivalent"
 
