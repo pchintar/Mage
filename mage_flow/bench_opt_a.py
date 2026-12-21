@@ -93,6 +93,7 @@ def benchmark(args):
             from transformers.cache_utils import StaticLayer
             original_cache_init = StaticLayer.lazy_initialization
             suppressed_marks = [0]
+            initialized_layers = []
 
             def no_static_address(tensor, *a, **kw):
                 # Inductor without CUDA graphs needs fixed shapes, not fixed pointers.
@@ -101,7 +102,10 @@ def benchmark(args):
 
             def initialize_cache(layer, *a, **kw):
                 with patch.object(torch._dynamo, "mark_static_address", no_static_address):
-                    return original_cache_init(layer, *a, **kw)
+                    result = original_cache_init(layer, *a, **kw)
+                if args.release_cache_storage:
+                    initialized_layers.append(layer)
+                return result
 
         def get_compiled(*a, **kw):
             compile_requests[0] += 1
@@ -114,6 +118,8 @@ def benchmark(args):
                 previous_cache = getattr(hf, "_cache", None)
                 tokens = None
                 before = torch.cuda.memory_allocated()
+                if mode and args.release_cache_storage:
+                    initialized_layers.clear()
 
                 def generate(*ga, **gkw):
                     nonlocal tokens
@@ -144,6 +150,23 @@ def benchmark(args):
                         assert torch.equal(tokens, baseline_tokens[prompt]), "Screening tokens changed"
                     return verdict
                 finally:
+                    if mode and args.release_cache_storage:
+                        # Only layers freshly initialized for this call are tracked.
+                        # Drop Python references, never resize storage or mutate its data.
+                        from weakref import ref
+                        tracked = []
+                        for layer in initialized_layers:
+                            for name in ("keys", "values"):
+                                tensor = getattr(layer, name, None)
+                                if isinstance(tensor, torch.Tensor):
+                                    if capture:
+                                        tracked.append(ref(tensor))
+                                    setattr(layer, name, None)
+                                del tensor
+                        initialized_layers.clear()
+                        if capture:
+                            print("request cache tensor references still alive:",
+                                  sum(w() is not None for w in tracked), "/", len(tracked), flush=True)
                     if mode:
                         # Release the experimental request cache before DiT/VAE.
                         if had_cache:
@@ -335,6 +358,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
+    parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
@@ -349,6 +373,8 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
+    if args.release_cache_storage and not args.unmark_cache_addresses:
+        parser.error("--release-cache-storage requires --unmark-cache-addresses")
     if args.unmark_cache_addresses and not (args.opt_screen or args.opt_ab_screen):
         parser.error("--unmark-cache-addresses requires a compiled screening comparison")
     if (args.opt_screen or args.opt_ab_screen) and (args.backend != "sdpa" or args.profile_stages):
