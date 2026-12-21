@@ -98,7 +98,7 @@ def benchmark(enc, prompt, warmup, repeats):
           max(m[1] for m in results[False]), flush=True)
 
 
-def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False):
+def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False, inductor=False):
     """Compare clean eager baseline with a warmed CUDA-graphs compile backend."""
     from transformers import CompileConfig
     from torch._dynamo.utils import counters
@@ -107,7 +107,10 @@ def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False):
     original = hf.generate
     get_compiled = hf.get_compiled_call
     compile_requests = 0
-    config = CompileConfig(fullgraph=True, dynamic=False, backend="cudagraphs", mode=None)
+    config = (CompileConfig(fullgraph=True, dynamic=False, backend="inductor", mode=None,
+                            options={"triton.cudagraphs": False}) if inductor else
+              CompileConfig(fullgraph=True, dynamic=False, backend="cudagraphs", mode=None))
+    candidate_name = "inductor_no_graphs" if inductor else "cudagraphs"
 
     def compiled_call(*args, **kwargs):
         nonlocal compile_requests
@@ -156,13 +159,13 @@ def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False):
                     torch._dynamo.mark_static_address(param, guard=True)
                 print("marked frozen parameters:", len(parameters), "MiB:",
                       sum(p.numel()*p.element_size() for p in parameters)/2**20, flush=True)
-            print("Starting CUDA-graph compilation (cold cost measured separately)", flush=True)
+            print("Starting", candidate_name, "compilation (cold cost measured separately)", flush=True)
             cold, verdict, b = run(True, capture=True)
             print("cold [ms, peak allocated MiB, peak reserved MiB, resident MiB]:", cold, flush=True)
             exact = reference == verdict and torch.equal(a, b)
             print("cold exact tokens and verdict:", exact, "compiled call requests:", compile_requests, flush=True)
             if not exact:
-                raise RuntimeError("Graph candidate rejected: screening output changed")
+                raise RuntimeError("Compiled candidate rejected: screening output changed")
             if compile_requests == 0:
                 raise RuntimeError("HF did not activate compiled generation")
         for _ in range(warmup):
@@ -174,14 +177,14 @@ def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False):
             if verdict != reference:
                 raise RuntimeError("Screening verdict changed during benchmark")
             results[graph].append(m)
-            print(f"graph={graph} ms={m[0]:.3f} allocated_peak_MiB={m[1]:.3f} "
+            print(f"mode={candidate_name if graph else 'original'} ms={m[0]:.3f} allocated_peak_MiB={m[1]:.3f} "
                   f"reserved_peak_MiB={m[2]:.3f} resident_MiB={m[3]:.3f}", flush=True)
         if graph:
             _, verdict, b = run(True, capture=True)
             exact = verdict == reference and torch.equal(a, b)
             print("warm exact tokens and verdict:", exact, flush=True)
             if not exact:
-                raise RuntimeError("Warmed graph screening output changed")
+                raise RuntimeError("Warmed compiled screening output changed")
     med = {k: [statistics.median(col) for col in zip(*v)] for k,v in results.items()}
     print("median [ms, peak allocated MiB, peak reserved MiB, resident MiB]:", med, flush=True)
     print("speedup:", med[False][0] / med[True][0],
@@ -196,7 +199,9 @@ def main():
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--all-prompts", action="store_true")
-    p.add_argument("--graph", action="store_true", help="Experimental compiled CUDA graphs; baseline measured first")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--graph", action="store_true", help="Experimental compiled CUDA graphs; baseline measured first")
+    modes.add_argument("--inductor", action="store_true", help="Kernel fusion with CUDA graphs disabled; baseline measured first")
     p.add_argument("--static-addresses", action="store_true", help="Mark frozen parameters static for graph-only experiment")
     args = p.parse_args()
     if args.static_addresses and not args.graph:
@@ -204,10 +209,11 @@ def main():
     if args.warmup < 0 or args.repeats < 1:
         p.error("Require warmup >= 0, repeats >= 1")
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type="sdpa")
-    if args.graph:
+    if args.graph or args.inductor:
         if args.all_prompts:
             p.error("Graph diagnostic currently benchmarks one prompt per process")
-        benchmark_graph(pipe.model.txt_enc, PROMPTS[0], args.warmup, args.repeats, args.static_addresses)
+        benchmark_graph(pipe.model.txt_enc, PROMPTS[0], args.warmup, args.repeats,
+                        args.static_addresses, args.inductor)
     else:
         for prompt in PROMPTS if args.all_prompts else PROMPTS[:1]:
             benchmark(pipe.model.txt_enc, prompt, args.warmup, args.repeats)
