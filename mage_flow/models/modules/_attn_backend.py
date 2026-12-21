@@ -186,8 +186,19 @@ def _resolve_sdpa() -> Callable[..., Any]:
         # q/k/v: (total_tokens, nheads, head_dim). Dispatch SDPA per sequence,
         # then concat. Python-level loop is fine since nseq is small (one per
         # image in the pack) and image-gen latency is dominated by sampling.
-        cu_q = cu_seqlens_q.tolist()
-        cu_k = cu_seqlens_k.tolist()
+        host_cu = _unused.get("mage_host_cu")
+        if host_cu is None:
+            cu_q = cu_seqlens_q.tolist()
+            cu_k = cu_seqlens_k.tolist()
+        else:
+            # The DiT uses identical Q/K segment boundaries. The request-local
+            # PackedLayout computes these from the original cumulative lengths.
+            if (len(host_cu) != cu_seqlens_q.numel()
+                or len(host_cu) != cu_seqlens_k.numel()
+                or host_cu[0] != 0 or host_cu[-1] != q.shape[0]
+                or host_cu[-1] != k.shape[0]):
+                raise ValueError("Invalid cached DiT SDPA boundaries")
+            cu_q = cu_k = host_cu
         outs = []
         for qs, qe, ks, ke in zip(cu_q[:-1], cu_q[1:], cu_k[:-1], cu_k[1:]):
             # (s, h, d) → (1, h, s, d)
@@ -223,6 +234,10 @@ def _resolve() -> Callable[..., Any]:
 
 
 def flash_attn_varlen_func(*args, **kwargs):
+    # Private request-local metadata is consumed only by SDPA; never forward
+    # the extra argument to external FlashAttention implementations.
+    if _BACKEND != "sdpa":
+        kwargs.pop("mage_host_cu", None)
     return _resolve()(*args, **kwargs)
 
 
