@@ -74,7 +74,7 @@ def benchmark(args):
     transformer = pipe.model.transformer
     screening_test = args.opt_screen or args.opt_ab_screen
     if screening_test:
-        from contextlib import contextmanager
+        from contextlib import contextmanager, ExitStack
         from unittest.mock import patch
         from transformers import CompileConfig
         from mage_flow.profile_screening import checked
@@ -88,6 +88,20 @@ def benchmark(args):
         baseline_tokens = {}
         compile_requests = [0]
         original_get_compiled = hf.get_compiled_call
+
+        if args.unmark_cache_addresses:
+            from transformers.cache_utils import StaticLayer
+            original_cache_init = StaticLayer.lazy_initialization
+            suppressed_marks = [0]
+
+            def no_static_address(tensor, *a, **kw):
+                # Inductor without CUDA graphs needs fixed shapes, not fixed pointers.
+                # Only suppress marks made during this StaticLayer initialization.
+                suppressed_marks[0] += 1
+
+            def initialize_cache(layer, *a, **kw):
+                with patch.object(torch._dynamo, "mark_static_address", no_static_address):
+                    return original_cache_init(layer, *a, **kw)
 
         def get_compiled(*a, **kw):
             compile_requests[0] += 1
@@ -113,7 +127,11 @@ def benchmark(args):
                     return out
 
                 try:
-                    with patch.object(hf, "generate", generate), patch.object(hf, "get_compiled_call", get_compiled):
+                    with ExitStack() as stack:
+                        stack.enter_context(patch.object(hf, "generate", generate))
+                        stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
+                        if mode and args.unmark_cache_addresses:
+                            stack.enter_context(patch.object(StaticLayer, "lazy_initialization", initialize_cache))
                         verdict = original_screen(prompt, *a, **kw)
                     signature = checked(verdict)
                     if not mode:
@@ -222,6 +240,8 @@ def benchmark(args):
               max(m[4] for m in results[1])-max(m[4] for m in results[0]), flush=True)
         from torch._dynamo.utils import counters
         print("Dynamo graph stats:", dict(counters["stats"]), flush=True)
+        if args.unmark_cache_addresses:
+            print("Suppressed cache-only static-address marks:", suppressed_marks[0], flush=True)
     else:
         for mode in (0, 1):
             for _ in range(args.warmup):
@@ -314,6 +334,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
+    parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
@@ -328,6 +349,8 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
+    if args.unmark_cache_addresses and not (args.opt_screen or args.opt_ab_screen):
+        parser.error("--unmark-cache-addresses requires a compiled screening comparison")
     if (args.opt_screen or args.opt_ab_screen) and (args.backend != "sdpa" or args.profile_stages):
         parser.error("Experimental screening comparison requires SDPA and no stage profiling")
     print("comparison:", "A+B vs A+B+screening" if args.opt_screen else
