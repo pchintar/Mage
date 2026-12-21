@@ -655,6 +655,19 @@ class MageFlowTransformerBlock(nn.Module):
         packed_layout = (joint_attention_kwargs or {}).get("packed_layout")
         img_sample_ids = packed_layout.img_sample_ids if packed_layout is not None else None
         txt_sample_ids = packed_layout.txt_sample_ids if packed_layout is not None else None
+        fuse = bool((joint_attention_kwargs or {}).get("fuse_modulation"))
+        if fuse:
+            from . import _fused_modulation as fused
+
+        def modulate(x, params, cu_lens, ids):
+            if fuse:
+                return fused.modulate(x, params, ids), None
+            return self._modulate(x, params, cu_lens=cu_lens, sample_ids=ids)
+
+        def residual(x, update, params, gate, ids):
+            if fuse:
+                return fused.residual(x, update, params, ids)
+            return x + gate * update
 
         img_mod_params = self.img_mod(temb)  # [B, 6*dim]
         txt_mod_params = self.txt_mod(temb)  # [B, 6*dim]
@@ -673,11 +686,11 @@ class MageFlowTransformerBlock(nn.Module):
 
         # Process image stream - norm1 + modulation
         img_normed = self.img_norm1(hidden_states)
-        img_modulated, img_gate1 = self._modulate(img_normed, img_mod1, cu_lens=img_cu_lens, sample_ids=img_sample_ids)
+        img_modulated, img_gate1 = modulate(img_normed, img_mod1, img_cu_lens, img_sample_ids)
 
         # Process text stream - norm1 + modulation
         txt_normed = self.txt_norm1(encoder_hidden_states)
-        txt_modulated, txt_gate1 = self._modulate(txt_normed, txt_mod1, cu_lens=txt_cu_lens, sample_ids=txt_sample_ids)
+        txt_modulated, txt_gate1 = modulate(txt_normed, txt_mod1, txt_cu_lens, txt_sample_ids)
 
         # Use MageDoubleStreamAttnProcessor for joint attention computation
         # This directly implements the DoubleStreamLayerMegatron logic:
@@ -705,20 +718,20 @@ class MageFlowTransformerBlock(nn.Module):
         img_attn_output, txt_attn_output = attn_output
 
         # Apply attention gates and add residual (like in Megatron)
-        hidden_states = hidden_states + img_gate1 * img_attn_output
-        encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+        hidden_states = residual(hidden_states, img_attn_output, img_mod1, img_gate1, img_sample_ids)
+        encoder_hidden_states = residual(encoder_hidden_states, txt_attn_output, txt_mod1, txt_gate1, txt_sample_ids)
 
         # Process image stream - norm2 + MLP
         img_normed2 = self.img_norm2(hidden_states)
-        img_modulated2, img_gate2 = self._modulate(img_normed2, img_mod2, cu_lens=img_cu_lens, sample_ids=img_sample_ids)
+        img_modulated2, img_gate2 = modulate(img_normed2, img_mod2, img_cu_lens, img_sample_ids)
         img_mlp_output = self.img_mlp(img_modulated2)
-        hidden_states = hidden_states + img_gate2 * img_mlp_output
+        hidden_states = residual(hidden_states, img_mlp_output, img_mod2, img_gate2, img_sample_ids)
 
         # Process text stream - norm2 + MLP
         txt_normed2 = self.txt_norm2(encoder_hidden_states)
-        txt_modulated2, txt_gate2 = self._modulate(txt_normed2, txt_mod2, cu_lens=txt_cu_lens, sample_ids=txt_sample_ids)
+        txt_modulated2, txt_gate2 = modulate(txt_normed2, txt_mod2, txt_cu_lens, txt_sample_ids)
         txt_mlp_output = self.txt_mlp(txt_modulated2)
-        encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
+        encoder_hidden_states = residual(encoder_hidden_states, txt_mlp_output, txt_mod2, txt_gate2, txt_sample_ids)
 
         # Clip to prevent overflow for fp16
         if encoder_hidden_states.dtype == torch.float16:
