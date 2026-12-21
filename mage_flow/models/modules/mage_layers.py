@@ -1,5 +1,6 @@
 import math
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -384,6 +385,15 @@ class PackedLayout:
     img_dest_indices: Tensor
     txt_dest_indices: Tensor
 
+    @cached_property
+    def host_joint_cu(self):
+        # Single packed segment spans all tokens; no device read is needed.
+        if self.joint_cu_lens.numel() == 2:
+            return (0, self.total_tokens)
+        # For multiple segments, transfer once per request rather than
+        # twice per attention block; this is the exact original boundary list.
+        return tuple(self.joint_cu_lens.tolist())
+
     @classmethod
     def build(cls, img_cu, txt_cu, n_img: int, n_txt: int):
         img_lens = img_cu[1:] - img_cu[:-1]
@@ -569,6 +579,9 @@ class MageDoubleStreamAttnProcessor:
                 joint_query = pack(txt_query, img_query)
                 joint_key = pack(txt_key, img_key)
                 joint_value = pack(txt_value, img_value)
+        sdpa_kwargs = {}
+        if packed_layout is not None and kwargs.get("cache_sdpa_boundaries", False):
+            sdpa_kwargs["mage_host_cu"] = packed_layout.host_joint_cu
         joint_attn_output = flash_attn_varlen_func(
             joint_query,
             joint_key,
@@ -580,6 +593,7 @@ class MageDoubleStreamAttnProcessor:
             dropout_p=0.0,
             softmax_scale=None,
             causal=False,
+            **sdpa_kwargs,
         )
 
         if packed_layout is not None and joint_cu_lens.numel() == 2:
