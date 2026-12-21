@@ -80,6 +80,16 @@ def benchmark(args):
         from mage_flow.profile_screening import checked
         enc = pipe.model.txt_enc
         hf = enc.hf_module
+        if args.hybrid_screen:
+            assert hf.config.text_config._attn_implementation == "flash_attention_2", (
+                "Hybrid requires an actual FA2 baseline; unset VF_HF_ATTN_IMPL")
+            print("Hybrid: FA2 baseline; candidate uses SDPA only during screening", flush=True)
+
+        def set_screen_impl(impl):
+            hf.set_attn_implementation(impl)
+            assert hf.config.text_config._attn_implementation == impl, (
+                "Qwen text attention backend did not switch to " + impl)
+
         compile_config = CompileConfig(fullgraph=True, dynamic=False, backend="inductor",
                                        mode=None, options={"triton.cudagraphs": False})
         original_screen = enc.screen_text
@@ -134,6 +144,11 @@ def benchmark(args):
 
                 try:
                     with ExitStack() as stack:
+                        if mode and args.hybrid_screen:
+                            # Restore FA2 even on screening failure; no changes to
+                            # prompt conditioning, DiT, policy, or decoding rules.
+                            stack.callback(set_screen_impl, "flash_attention_2")
+                            set_screen_impl("sdpa")
                         stack.enter_context(patch.object(hf, "generate", generate))
                         stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
@@ -356,6 +371,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
     group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
+    parser.add_argument("--hybrid-screen", action="store_true", help="With --backend flash2 --opt-ab-screen, compile SDPA only during screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -377,8 +393,10 @@ if __name__ == "__main__":
         parser.error("--release-cache-storage requires --unmark-cache-addresses")
     if args.unmark_cache_addresses and not (args.opt_screen or args.opt_ab_screen):
         parser.error("--unmark-cache-addresses requires a compiled screening comparison")
-    if (args.opt_screen or args.opt_ab_screen) and (args.backend != "sdpa" or args.profile_stages):
-        parser.error("Experimental screening comparison requires SDPA and no stage profiling")
+    if args.hybrid_screen and not (args.opt_ab_screen and args.backend == "flash2"):
+        parser.error("--hybrid-screen requires --opt-ab-screen --backend flash2")
+    if (args.opt_screen or args.opt_ab_screen) and ((args.backend != "sdpa" and not args.hybrid_screen) or args.profile_stages):
+        parser.error("Compiled screening requires SDPA, or explicit --hybrid-screen, and no stage profiling")
     print("comparison:", "A+B vs A+B+screening" if args.opt_screen else
           "original vs A+B+screening" if args.opt_ab_screen else
           "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
