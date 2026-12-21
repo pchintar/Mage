@@ -284,6 +284,45 @@ class Attention(nn.Module):
 
         self.set_processor(processor)
 
+    @torch.no_grad()
+    def prepare_packed_qkv(self):
+        """Pack once after final device/dtype placement, for inference only.
+
+        Original Linear parameters become disjoint views of the packed storage.
+        Separate projections remain available for the controlled A/B comparison.
+        """
+        if self.training:
+            raise RuntimeError("Packed QKV preparation requires eval mode")
+        if hasattr(self, "_packed_img_qkv"):
+            return
+
+        def pack(layers):
+            sizes = tuple(layer.out_features for layer in layers)
+            w = torch.cat([layer.weight.detach() for layer in layers], dim=0)
+            biases = [layer.bias for layer in layers]
+            if all(bias is None for bias in biases):
+                bias = None
+            elif all(bias is not None for bias in biases):
+                bias = torch.cat([v.detach() for v in biases], dim=0)
+            else:
+                raise RuntimeError("Mixed QKV bias configuration is unsupported")
+            for layer, view in zip(layers, w.split(sizes, dim=0)):
+                layer.weight.set_(view)
+            if bias is not None:
+                for layer, view in zip(layers, bias.split(sizes, dim=0)):
+                    layer.bias.set_(view)
+            return w, bias, sizes
+
+        self._packed_img_qkv = pack((self.to_q, self.to_k, self.to_v))
+        self._packed_txt_qkv = pack((self.add_q_proj, self.add_k_proj, self.add_v_proj))
+
+    def packed_qkv(self, x, text=False):
+        w, bias, sizes = self._packed_txt_qkv if text else self._packed_img_qkv
+        if self.training or torch.is_grad_enabled() or w.device != x.device or w.dtype != x.dtype:
+            raise RuntimeError("Packed QKV is inference-only; prepare after device/dtype placement")
+        # Preserve the original projection layout for downstream normalization and RoPE.
+        return tuple(part.contiguous() for part in F.linear(x, w, bias).split(sizes, dim=-1))
+
     def set_processor(self, processor) -> None:
         self.processor = processor
 
@@ -398,15 +437,17 @@ class MageDoubleStreamAttnProcessor:
         # logger.info(f"hidden_states: {hidden_states.shape}")
         # logger.info(f"encoder_hidden_states: {encoder_hidden_states.shape}")
 
-        # Compute QKV for image stream (sample projections)
-        img_query = attn.to_q(hidden_states)
-        img_key = attn.to_k(hidden_states)
-        img_value = attn.to_v(hidden_states)
-
-        # Compute QKV for text stream (context projections)
-        txt_query = attn.add_q_proj(encoder_hidden_states)
-        txt_key = attn.add_k_proj(encoder_hidden_states)
-        txt_value = attn.add_v_proj(encoder_hidden_states)
+        if kwargs.get("packed_qkv", False):
+            img_query, img_key, img_value = attn.packed_qkv(hidden_states)
+            txt_query, txt_key, txt_value = attn.packed_qkv(encoder_hidden_states, text=True)
+        else:
+            # Separate Q/K/V projections remain the baseline.
+            img_query = attn.to_q(hidden_states)
+            img_key = attn.to_k(hidden_states)
+            img_value = attn.to_v(hidden_states)
+            txt_query = attn.add_q_proj(encoder_hidden_states)
+            txt_key = attn.add_k_proj(encoder_hidden_states)
+            txt_value = attn.add_v_proj(encoder_hidden_states)
 
         # Reshape for multi-head attention
         img_query = img_query.unflatten(-1, (attn.heads, -1))
