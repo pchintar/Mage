@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -122,6 +123,8 @@ class MageFlow(nn.Module):
         attention_kwargs = attention_kwargs or {}
         if packed_layout is not None and not self.training and not torch.is_grad_enabled():
             attention_kwargs = {**attention_kwargs, "packed_layout": packed_layout}
+            if os.environ.get("MAGE_FLOW_OPT_B", "0") == "1" and img.dtype == torch.bfloat16:
+                attention_kwargs["fuse_modulation"] = True
         else:
             packed_layout = None
 
