@@ -98,18 +98,106 @@ def benchmark(enc, prompt, warmup, repeats):
           max(m[1] for m in results[False]), flush=True)
 
 
+def benchmark_graph(enc, prompt, warmup, repeats):
+    """Compare clean eager baseline with a warmed CUDA-graphs compile backend."""
+    from transformers import CompileConfig
+    from torch._dynamo.utils import counters
+
+    hf = enc.hf_module
+    original = hf.generate
+    get_compiled = hf.get_compiled_call
+    compile_requests = 0
+    config = CompileConfig(fullgraph=True, dynamic=False, backend="cudagraphs", mode=None)
+
+    def compiled_call(*args, **kwargs):
+        nonlocal compile_requests
+        compile_requests += 1
+        return get_compiled(*args, **kwargs)
+
+    def run(graph, capture=False):
+        tokens = None
+
+        def generate(*args, **kwargs):
+            nonlocal tokens
+            if graph:
+                kwargs.update(cache_implementation="static", disable_compile=False,
+                              compile_config=config)
+            out = original(*args, **kwargs)
+            if capture:
+                seq = out if isinstance(out, torch.Tensor) else out.sequences
+                tokens = seq.detach().cpu()
+            return out
+
+        with patch.object(hf, "generate", generate), patch.object(hf, "get_compiled_call", compiled_call):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            verdict = enc.screen_text(prompt)
+            torch.cuda.synchronize()
+            elapsed = (time.perf_counter() - start) * 1000
+            peak = torch.cuda.max_memory_allocated() / 2**20
+            reserved = torch.cuda.max_memory_reserved() / 2**20
+            resident = torch.cuda.memory_allocated() / 2**20
+        return (elapsed, peak, reserved, resident), checked(verdict), tokens
+
+    # Baseline before compilation so its VRAM measurements exclude persistent
+    # graph pools and static cache. Keep the graph/cache alive for warmed replay.
+    _, reference, a = run(False, capture=True)
+    results = {False: [], True: []}
+    for graph in (False, True):
+        if graph:
+            print("Starting CUDA-graph compilation (cold cost measured separately)", flush=True)
+            cold, verdict, b = run(True, capture=True)
+            print("cold [ms, peak allocated MiB, peak reserved MiB, resident MiB]:", cold, flush=True)
+            exact = reference == verdict and torch.equal(a, b)
+            print("cold exact tokens and verdict:", exact, "compiled call requests:", compile_requests, flush=True)
+            if not exact:
+                raise RuntimeError("Graph candidate rejected: screening output changed")
+            if compile_requests == 0:
+                raise RuntimeError("HF did not activate compiled generation")
+        for _ in range(warmup):
+            _, verdict, _ = run(graph)
+            if verdict != reference:
+                raise RuntimeError("Screening verdict changed during warmup")
+        for _ in range(repeats):
+            m, verdict, _ = run(graph)
+            if verdict != reference:
+                raise RuntimeError("Screening verdict changed during benchmark")
+            results[graph].append(m)
+            print(f"graph={graph} ms={m[0]:.3f} allocated_peak_MiB={m[1]:.3f} "
+                  f"reserved_peak_MiB={m[2]:.3f} resident_MiB={m[3]:.3f}", flush=True)
+        if graph:
+            _, verdict, b = run(True, capture=True)
+            exact = verdict == reference and torch.equal(a, b)
+            print("warm exact tokens and verdict:", exact, flush=True)
+            if not exact:
+                raise RuntimeError("Warmed graph screening output changed")
+    med = {k: [statistics.median(col) for col in zip(*v)] for k,v in results.items()}
+    print("median [ms, peak allocated MiB, peak reserved MiB, resident MiB]:", med, flush=True)
+    print("speedup:", med[False][0] / med[True][0],
+          "peak allocated delta MiB:", max(m[1] for m in results[True]) -
+          max(m[1] for m in results[False]), flush=True)
+    print("compile requests:", compile_requests, "Dynamo counters:", {k: dict(v) for k,v in counters.items()}, flush=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="mage-flow-community/Mage-Flow-Turbo")
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--all-prompts", action="store_true")
+    p.add_argument("--graph", action="store_true", help="Experimental compiled CUDA graphs; baseline measured first")
     args = p.parse_args()
     if args.warmup < 0 or args.repeats < 1:
         p.error("Require warmup >= 0, repeats >= 1")
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type="sdpa")
-    for prompt in PROMPTS if args.all_prompts else PROMPTS[:1]:
-        benchmark(pipe.model.txt_enc, prompt, args.warmup, args.repeats)
+    if args.graph:
+        if args.all_prompts:
+            p.error("Graph diagnostic currently benchmarks one prompt per process")
+        benchmark_graph(pipe.model.txt_enc, PROMPTS[0], args.warmup, args.repeats)
+    else:
+        for prompt in PROMPTS if args.all_prompts else PROMPTS[:1]:
+            benchmark(pipe.model.txt_enc, prompt, args.warmup, args.repeats)
 
 
 if __name__ == "__main__":
