@@ -10,6 +10,7 @@ import torch
 from mage_flow.models.mage_flow import MageFlow, MageFlowParams
 from mage_flow.models.modules.mage_layers import PackedLayout
 from mage_flow.pipeline import MageFlowPipeline
+from mage_flow.models.modules._attn_backend import set_attn_backend
 
 
 def cu(lens):
@@ -59,7 +60,7 @@ def smoke():
 
 @torch.no_grad()
 def benchmark(args):
-    pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda")
+    pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type=args.backend)
     transformer = pipe.model.transformer
     prompts = ["A mountain lake reflecting a clear blue sky"]
     heights, widths = [args.size], [args.size]
@@ -133,6 +134,7 @@ def benchmark(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=None, help="HF checkpoint or local directory")
+    parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--cfg", type=float, default=1.0)
@@ -144,6 +146,8 @@ if __name__ == "__main__":
     assert torch.cuda.is_available(), "Run on the SCC GPU node"
     assert args.repeats > 0 and args.warmup >= 0
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
+    print("attention backend:", args.backend)
+    set_attn_backend(args.backend)
     smoke()
     if args.model:
         benchmark(args)
