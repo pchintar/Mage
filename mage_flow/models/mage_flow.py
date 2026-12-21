@@ -135,6 +135,8 @@ class MageFlow(nn.Module):
                 attention_kwargs["fuse_modulation"] = True
             if os.environ.get("MAGE_FLOW_OPT_C", "0") == "1":
                 attention_kwargs["packed_qkv"] = True
+            if os.environ.get("MAGE_FLOW_OPT_D", "0") == "1":
+                attention_kwargs["cache_sdpa_boundaries"] = True
         else:
             packed_layout = None
 
