@@ -88,13 +88,34 @@ def benchmark(args):
                                        backend="inductor", mode=None,
                                        options={"triton.cudagraphs": False})
         compile_screen = True
-        print("Screening backend:", expected_impl, "fullgraph:", compile_config.fullgraph, flush=True)
+        print("Screening backend:", expected_impl, "cache:",
+              "original DynamicCache" if args.dynamic_screen else "StaticCache",
+              "fullgraph:", compile_config.fullgraph, flush=True)
         original_screen = enc.screen_text
         original_generate = hf.generate
         baseline_verdicts = {}
         baseline_tokens = {}
         compile_requests = [0]
         original_get_compiled = hf.get_compiled_call
+        if args.dynamic_screen:
+            from functools import wraps
+            from transformers.cache_utils import DynamicCache
+            original_forward = hf.forward
+            # Compile only single-token decode. Prefill, cache creation/update,
+            # generation loop, stopping criteria and FA2 remain unchanged.
+            compiled_decode = torch.compile(
+                original_forward, backend="inductor", fullgraph=False, dynamic=True,
+                options={"triton.cudagraphs": False})
+
+            @wraps(original_forward)
+            def decode_forward(*a, **kw):
+                ids = kw.get("input_ids", a[0] if a else None)
+                if isinstance(ids, torch.Tensor) and ids.shape[-1] == 1:
+                    assert isinstance(kw.get("past_key_values"), DynamicCache), (
+                        "Expected original DynamicCache during FA2 decoding")
+                    compile_requests[0] += 1
+                    return compiled_decode(*a, **kw)
+                return original_forward(*a, **kw)
 
         if args.unmark_cache_addresses:
             from transformers.cache_utils import StaticLayer
@@ -130,7 +151,7 @@ def benchmark(args):
 
                 def generate(*ga, **gkw):
                     nonlocal tokens
-                    if mode:
+                    if mode and not args.dynamic_screen:
                         gkw.update(cache_implementation="static", disable_compile=not compile_screen,
                                    compile_config=compile_config if compile_screen else None)
                     out = original_generate(*ga, **gkw)
@@ -142,7 +163,10 @@ def benchmark(args):
                 try:
                     with ExitStack() as stack:
                         stack.enter_context(patch.object(hf, "generate", generate))
-                        stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
+                        if mode and args.dynamic_screen:
+                            stack.enter_context(patch.object(hf, "forward", decode_forward))
+                        elif not args.dynamic_screen:
+                            stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
                             stack.enter_context(patch.object(StaticLayer, "lazy_initialization", initialize_cache))
                         verdict = original_screen(prompt, *a, **kw)
@@ -252,7 +276,7 @@ def benchmark(args):
             run(0)
         for _ in range(args.repeats):
             record(0)
-        if args.backend == "flash2":
+        if args.backend == "flash2" and not args.dynamic_screen:
             print("Checking eager FA2 static-cache correctness before compilation", flush=True)
             compile_screen = False
             try:
@@ -272,12 +296,17 @@ def benchmark(args):
         run(1, capture=True)
         print("cold validation run ms:", (time.perf_counter()-t0)*1000,
               "compiled call requests:", compile_requests[0], flush=True)
-        assert compile_requests[0] > 0, "HF did not activate compilation"
+        assert compile_requests[0] > 0, "No compiled decoding calls observed"
         assert counters["stats"]["unique_graphs"] > graphs_before, "No new Dynamo graphs observed"
         for _ in range(args.warmup):
             run(1)
+        warmed_graphs = counters["stats"]["unique_graphs"]
         for _ in range(args.repeats):
             record(1)
+        if args.dynamic_screen:
+            extra_graphs = counters["stats"]["unique_graphs"] - warmed_graphs
+            print("New Dynamo graphs during timed candidate runs:", extra_graphs, flush=True)
+            assert extra_graphs == 0, "Candidate still recompiling during timing; not a steady-state result"
         _, images_b, states_b = run(1, capture=True)
         print("compiled screening token and verdict equality: True", flush=True)
         print("peak allocated delta MiB:",
@@ -381,6 +410,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
     group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
+    parser.add_argument("--dynamic-screen", action="store_true", help="Compile only single-token FA2 decode, keeping the original DynamicCache")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -398,6 +428,10 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
+    if args.dynamic_screen and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
+        parser.error("--dynamic-screen requires an FA2 screening comparison and --model")
+    if args.dynamic_screen and (args.unmark_cache_addresses or args.release_cache_storage):
+        parser.error("DynamicCache must not use static-cache cleanup options")
     if args.release_cache_storage and not args.unmark_cache_addresses:
         parser.error("--release-cache-storage requires --unmark-cache-addresses")
     if args.unmark_cache_addresses and not (args.opt_screen or args.opt_ab_screen):
