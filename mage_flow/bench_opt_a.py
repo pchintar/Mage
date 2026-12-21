@@ -98,6 +98,11 @@ def benchmark(args):
         baseline_tokens = {}
         compile_requests = [0]
         sync_skips = [0]
+        cache_appends, cache_grows = [0], [0]
+        if args.fa2_cache:
+            from transformers.cache_utils import DynamicLayer
+            original_cache_update = DynamicLayer.update
+            print("FA2 cache experiment: 32-token amortized capacity; exact logical-prefix views", flush=True)
         if args.fa2_sync:
             from transformers import modeling_flash_attention_utils as flash_utils
             original_packed_check = flash_utils._is_packed_sequence
@@ -216,7 +221,7 @@ def benchmark(args):
                         elif mode and args.regional_screen:
                             for layer, wrapper in regional_wrappers:
                                 stack.enter_context(patch.object(layer, "forward", wrapper))
-                        elif mode and args.fa2_sync:
+                        elif args.fa2_sync and (mode or (args.fa2_cache and args.opt_screen)):
                             def packed_check(position_ids, batch_size):
                                 # For a 1x1 integer tensor p, arange(1)+min(p)-p
                                 # is exactly zero. HF's packed predicate is false.
@@ -235,6 +240,45 @@ def benchmark(args):
                             stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
                             stack.enter_context(patch.object(StaticLayer, "lazy_initialization", initialize_cache))
+                        if mode and args.fa2_cache:
+                            def cache_update(layer, key_states, value_states, *ca, **ck):
+                                # Only normal single-token greedy decode. Prefill and
+                                # any other cache type/shape use HF's original update.
+                                if (type(layer) is not DynamicLayer or not layer.is_initialized
+                                        or key_states.ndim != 4 or key_states.shape[0] != 1
+                                        or key_states.shape[-2] != 1 or layer.keys.numel() == 0
+                                        or layer.keys.shape[:-2] != key_states.shape[:-2]
+                                        or layer.keys.shape[-1] != key_states.shape[-1]
+                                        or layer.values.shape[:-2] != value_states.shape[:-2]
+                                        or layer.values.shape[-1] != value_states.shape[-1]):
+                                    return original_cache_update(layer, key_states, value_states, *ca, **ck)
+                                old_k, old_v = layer.keys, layer.values
+                                n = old_k.shape[-2]
+                                if capture:
+                                    ref_k = torch.cat((old_k, key_states), dim=-2)
+                                    ref_v = torch.cat((old_v, value_states), dim=-2)
+                                # Retain backing storage on the request-local layer;
+                                # the externally visible sequence length is always n+1.
+                                kb = getattr(layer, "_mage_key_buffer", None)
+                                vb = getattr(layer, "_mage_value_buffer", None)
+                                if (kb is None or vb is None or kb.shape[-2] < n + 1
+                                        or old_k.data_ptr() != kb.data_ptr()
+                                        or old_v.data_ptr() != vb.data_ptr()):
+                                    kb = old_k.new_empty((*old_k.shape[:-2], n + 32, old_k.shape[-1]))
+                                    vb = old_v.new_empty((*old_v.shape[:-2], n + 32, old_v.shape[-1]))
+                                    kb[..., :n, :].copy_(old_k)
+                                    vb[..., :n, :].copy_(old_v)
+                                    layer._mage_key_buffer, layer._mage_value_buffer = kb, vb
+                                    cache_grows[0] += 1
+                                kb[..., n:n+1, :].copy_(key_states)
+                                vb[..., n:n+1, :].copy_(value_states)
+                                layer.keys, layer.values = kb[..., :n+1, :], vb[..., :n+1, :]
+                                cache_appends[0] += 1
+                                if capture:
+                                    assert torch.equal(layer.keys, ref_k) and torch.equal(layer.values, ref_v), (
+                                        "Cache valid-prefix differs from original concatenation")
+                                return layer.keys, layer.values
+                            stack.enter_context(patch.object(DynamicLayer, "update", cache_update))
                         verdict = original_screen(prompt, *a, **kw)
                     signature = checked(verdict)
                     if not mode:
@@ -357,12 +401,16 @@ def benchmark(args):
                 compile_screen = True
         from torch._dynamo.utils import counters
         graphs_before = counters["stats"]["unique_graphs"]
-        print("Starting FA2 sync correctness run" if args.fa2_sync else
+        print("Starting FA2 correctness run" if args.fa2_sync else
               "Starting compiled screening correctness/compile run", flush=True)
         t0 = time.perf_counter()
+        skips_before = sync_skips[0]
         run(1, capture=True)
         if args.fa2_sync:
-            print("Single-position predicates verified and skipped:", sync_skips[0], flush=True)
+            print("Single-position predicates verified and skipped:", sync_skips[0]-skips_before, flush=True)
+            if args.fa2_cache:
+                print("Cache appends verified:", cache_appends[0], "buffer growths:", cache_grows[0], flush=True)
+                assert cache_appends[0] > 0, "No eligible cache updates observed"
             assert sync_skips[0] > 0, "No eligible FA2 checks observed"
         else:
             print("cold validation run ms:", (time.perf_counter()-t0)*1000,
@@ -485,6 +533,7 @@ if __name__ == "__main__":
     screen_compile_group.add_argument("--dynamic-screen", action="store_true", help="Compile only single-token FA2 decode, keeping the original DynamicCache")
     screen_compile_group.add_argument("--regional-screen", action="store_true", help="Compile only single-token post-attention MLP/residual region, preserving original FA2 and DynamicCache")
     screen_compile_group.add_argument("--fa2-sync", action="store_true", help="Eliminate only redundant 1x1 integer packed-position checks during FA2 screening")
+    parser.add_argument("--fa2-cache", action="store_true", help="With --fa2-sync, amortize DynamicCache append; --opt-screen isolates cache gain over A+B+sync")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -502,6 +551,8 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
+    if args.fa2_cache and not args.fa2_sync:
+        parser.error("--fa2-cache requires --fa2-sync")
     if (args.dynamic_screen or args.regional_screen or args.fa2_sync) and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
         parser.error("This screening experiment requires an FA2 screening comparison and --model")
     if (args.dynamic_screen or args.regional_screen or args.fa2_sync) and (args.unmark_cache_addresses or args.release_cache_storage):
@@ -512,7 +563,8 @@ if __name__ == "__main__":
         parser.error("--unmark-cache-addresses requires a compiled screening comparison")
     if (args.opt_screen or args.opt_ab_screen) and (args.backend not in ("sdpa", "flash2") or args.profile_stages):
         parser.error("Compiled screening requires SDPA or FA2 and no stage profiling")
-    print("comparison:", "A+B vs A+B+screening" if args.opt_screen else
+    print("comparison:", "A+B+FA2 sync vs A+B+FA2 sync+cache" if args.opt_screen and args.fa2_cache else
+          "A+B vs A+B+screening" if args.opt_screen else
           "original vs A+B+screening" if args.opt_ab_screen else
           "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
     smoke(args.opt_b or args.opt_ab or args.opt_screen or args.opt_ab_screen)
