@@ -1,0 +1,149 @@
+"""A/B benchmark for request-local packing metadata (no weight changes)."""
+import argparse
+import os
+import statistics
+import time
+
+import numpy as np
+import torch
+
+from mage_flow.models.mage_flow import MageFlow, MageFlowParams
+from mage_flow.models.modules.mage_layers import PackedLayout
+from mage_flow.pipeline import MageFlowPipeline
+
+
+def cu(lens):
+    return torch.tensor([0, *np.cumsum(lens).tolist()], device="cuda", dtype=torch.int32)
+
+
+def error(a, b):
+    a, b = a.float(), b.float()
+    d = a - b
+    finite = bool(torch.isfinite(a).all() and torch.isfinite(b).all())
+    return dict(exact=bool(torch.equal(a, b)), finite=finite,
+                max_abs=float(d.abs().max()),
+                rel_l2=float(d.norm() / a.norm().clamp_min(1e-12)))
+
+
+@torch.no_grad()
+def smoke():
+    torch.manual_seed(42)
+    params = MageFlowParams(in_channels=128, out_channels=128, context_in_dim=256,
+                            hidden_size=128, num_heads=2, depth=2,
+                            axes_dim=[16, 24, 24], checkpoint=False)
+    model = MageFlow(params).cuda().bfloat16().eval()
+    for shapes, tl in [([(1, 8, 8)], [17]),
+                       ([(1, 8, 8), (1, 4, 12)], [17, 31])]:
+        il = [f*h*w for f, h, w in shapes]
+        ic, tc = cu(il), cu(tl)
+        img = torch.randn(1, sum(il), 128, device="cuda", dtype=torch.bfloat16)
+        txt = torch.randn(1, sum(tl), 256, device="cuda", dtype=torch.bfloat16)
+        t = torch.full((len(il),), 0.5, device="cuda", dtype=torch.bfloat16)
+        layout = PackedLayout.build(ic, tc, sum(il), sum(tl))
+        kw = dict(img=img, txt=txt, timesteps=t, img_shapes=[shapes],
+                  img_cu_seqlens=ic, txt_cu_seqlens=tc)
+        # Check independent reference packing indices, including mixed lengths.
+        dest = []
+        off_i = off_t = off_j = 0
+        for ni, nt in zip(il, tl):
+            dest.extend([(off_j + j, off_t + j, "text") for j in range(nt)])
+            dest.extend([(off_j + nt + j, off_i + j, "image") for j in range(ni)])
+            off_i += ni; off_t += nt; off_j += ni + nt
+        assert layout.txt_dest_indices.tolist() == [j for j, _, s in dest if s == "text"]
+        assert layout.img_dest_indices.tolist() == [j for j, _, s in dest if s == "image"]
+        a, b = model(**kw), model(**kw, packed_layout=layout)
+        metrics = error(a, b)
+        print("smoke", il, tl, metrics, flush=True)
+        assert metrics["finite"] and metrics["exact"], "Non-exact smoke result"
+
+
+@torch.no_grad()
+def benchmark(args):
+    pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda")
+    transformer = pipe.model.transformer
+    prompts = ["A mountain lake reflecting a clear blue sky"]
+    heights, widths = [args.size], [args.size]
+    if args.mixed:
+        prompts.append("A red ceramic vase on a wooden table")
+        heights.append(args.size // 2)
+        widths.append(args.size)
+    kw = dict(steps=args.steps, cfg=args.cfg, heights=heights, widths=widths,
+              seeds=list(range(42, 42 + len(prompts))), batch_cfg=not args.separate_cfg)
+
+    def run(mode, capture=False):
+        os.environ["MAGE_FLOW_OPT_A"] = str(mode)
+        events, outputs = [], []
+
+        def pre(_m, _inp):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            events.append((start, end))
+
+        def post(_m, _inp, out):
+            events[-1][1].record()
+            if capture:
+                outputs.append(out.detach().cpu())
+
+        h1 = transformer.register_forward_pre_hook(pre)
+        h2 = transformer.register_forward_hook(post)
+        try:
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            t0 = time.perf_counter()
+            images = pipe.generate(prompts, **kw)
+            torch.cuda.synchronize()
+            elapsed = 1000 * (time.perf_counter() - t0)
+            peak = torch.cuda.max_memory_allocated()
+            assert events, "No transformer calls observed"
+            dit = sum(s.elapsed_time(e) for s, e in events)
+            return (elapsed, dit, peak / 2**20, (peak-before) / 2**20), images, outputs
+        finally:
+            h1.remove()
+            h2.remove()
+
+    for mode in (0, 1):
+        for _ in range(args.warmup):
+            run(mode)
+    results = {0: [], 1: []}
+    for i in range(args.repeats):
+        for mode in ((0, 1) if i % 2 == 0 else (1, 0)):
+            m, _, _ = run(mode)
+            results[mode].append(m)
+            print(f"mode={mode} end_to_end_ms={m[0]:.3f} dit_ms={m[1]:.3f} "
+                  f"peak_MiB={m[2]:.1f} delta_MiB={m[3]:.1f}", flush=True)
+    med = {k: [statistics.median(col) for col in zip(*v)] for k, v in results.items()}
+    print("median [end_to_end_ms, dit_ms, peak_MiB, delta_MiB]", med)
+    print("speedup end-to-end/DiT:", med[0][0]/med[1][0], med[0][1]/med[1][1])
+
+    _, images_a, states_a = run(0, capture=True)
+    _, images_b, states_b = run(1, capture=True)
+    assert len(states_a) == len(states_b)
+    for i, (a, b) in enumerate(zip(states_a, states_b)):
+        print("denoise transformer call", i, error(a, b))
+    for i, (a, b) in enumerate(zip(images_a, images_b)):
+        aa = np.asarray(a).astype(np.float64)
+        bb = np.asarray(b).astype(np.float64)
+        mse = np.mean((aa - bb) ** 2)
+        print("image", i, "exact", bool(np.array_equal(aa, bb)),
+              "mae", np.abs(aa-bb).mean(), "psnr", float("inf") if mse == 0 else
+              10 * np.log10(255**2 / mse))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=None, help="HF checkpoint or local directory")
+    parser.add_argument("--size", type=int, default=1024)
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--cfg", type=float, default=1.0)
+    parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--separate-cfg", action="store_true")
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
+    assert torch.cuda.is_available(), "Run on the SCC GPU node"
+    assert args.repeats > 0 and args.warmup >= 0
+    print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
+    smoke()
+    if args.model:
+        benchmark(args)
