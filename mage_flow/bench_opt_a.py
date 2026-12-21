@@ -89,8 +89,8 @@ def benchmark(args):
                                        options={"triton.cudagraphs": False})
         compile_screen = True
         print("Screening backend:", expected_impl, "cache:",
-              "original DynamicCache" if args.dynamic_screen else "StaticCache",
-              "fullgraph:", compile_config.fullgraph, flush=True)
+              "original DynamicCache" if args.dynamic_screen or args.regional_screen else "StaticCache",
+              "fullgraph:", True if args.regional_screen else compile_config.fullgraph, flush=True)
         original_screen = enc.screen_text
         original_generate = hf.generate
         baseline_verdicts = {}
@@ -135,6 +135,48 @@ def benchmark(args):
                     initialized_layers.append(layer)
                 return result
 
+        if args.regional_screen:
+            import functools
+            from transformers.cache_utils import DynamicCache
+            from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextDecoderLayer
+            layers = [m for m in hf.modules() if isinstance(m, Qwen3VLTextDecoderLayer)]
+            assert layers, "No Qwen3-VL text decoder layers found"
+
+            # Exactly the upstream post-attention residual + normalized MLP
+            # sequence. Pass only modules/tensors needed by this region: no
+            # layer_idx, cache, positions or attention masks enter Dynamo.
+            def tail(norm, mlp, residual, attn_output):
+                hidden = residual + attn_output
+                return hidden + mlp(norm(hidden))
+
+            compiled_tail = torch.compile(tail, backend="inductor", fullgraph=True,
+                                          dynamic=False, options={"triton.cudagraphs": False})
+
+            def regional_forward(layer, original):
+                @functools.wraps(original)
+                def call(hidden_states, position_embeddings, attention_mask=None,
+                         position_ids=None, past_key_values=None, use_cache=False, **kw):
+                    if hidden_states.shape[1] != 1:
+                        return original(hidden_states, position_embeddings,
+                                        attention_mask=attention_mask, position_ids=position_ids,
+                                        past_key_values=past_key_values, use_cache=use_cache, **kw)
+                    assert isinstance(past_key_values, DynamicCache), "Expected original DynamicCache"
+                    # Upstream Qwen3VLTextDecoderLayer.forward, through attention.
+                    residual = hidden_states
+                    attn_output, _ = layer.self_attn(
+                        hidden_states=layer.input_layernorm(hidden_states),
+                        attention_mask=attention_mask, position_ids=position_ids,
+                        past_key_values=past_key_values, use_cache=use_cache,
+                        position_embeddings=position_embeddings, **kw)
+                    compile_requests[0] += 1
+                    return compiled_tail(layer.post_attention_layernorm, layer.mlp,
+                                         residual, attn_output)
+                return call
+
+            regional_wrappers = [(layer, regional_forward(layer, layer.forward)) for layer in layers]
+            print("Regional compilation: decode-only post-attention tail in", len(layers),
+                  "layers; FA2 and DynamicCache remain eager", flush=True)
+
         def get_compiled(*a, **kw):
             compile_requests[0] += 1
             return original_get_compiled(*a, **kw)
@@ -151,7 +193,7 @@ def benchmark(args):
 
                 def generate(*ga, **gkw):
                     nonlocal tokens
-                    if mode and not args.dynamic_screen:
+                    if mode and not (args.dynamic_screen or args.regional_screen):
                         gkw.update(cache_implementation="static", disable_compile=not compile_screen,
                                    compile_config=compile_config if compile_screen else None)
                     out = original_generate(*ga, **gkw)
@@ -165,7 +207,10 @@ def benchmark(args):
                         stack.enter_context(patch.object(hf, "generate", generate))
                         if mode and args.dynamic_screen:
                             stack.enter_context(patch.object(hf, "forward", decode_forward))
-                        elif not args.dynamic_screen:
+                        elif mode and args.regional_screen:
+                            for layer, wrapper in regional_wrappers:
+                                stack.enter_context(patch.object(layer, "forward", wrapper))
+                        elif not (args.dynamic_screen or args.regional_screen):
                             stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
                             stack.enter_context(patch.object(StaticLayer, "lazy_initialization", initialize_cache))
@@ -276,7 +321,7 @@ def benchmark(args):
             run(0)
         for _ in range(args.repeats):
             record(0)
-        if args.backend == "flash2" and not args.dynamic_screen:
+        if args.backend == "flash2" and not (args.dynamic_screen or args.regional_screen):
             print("Checking eager FA2 static-cache correctness before compilation", flush=True)
             compile_screen = False
             try:
@@ -303,7 +348,7 @@ def benchmark(args):
         warmed_graphs = counters["stats"]["unique_graphs"]
         for _ in range(args.repeats):
             record(1)
-        if args.dynamic_screen:
+        if args.dynamic_screen or args.regional_screen:
             extra_graphs = counters["stats"]["unique_graphs"] - warmed_graphs
             print("New Dynamo graphs during timed candidate runs:", extra_graphs, flush=True)
             assert extra_graphs == 0, "Candidate still recompiling during timing; not a steady-state result"
@@ -410,7 +455,9 @@ if __name__ == "__main__":
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
     group.add_argument("--opt-screen", action="store_true", help="Compare A+B vs A+B + experimental compiled screening")
     group.add_argument("--opt-ab-screen", action="store_true", help="Compare original vs A+B + experimental compiled screening")
-    parser.add_argument("--dynamic-screen", action="store_true", help="Compile only single-token FA2 decode, keeping the original DynamicCache")
+    screen_compile_group = parser.add_mutually_exclusive_group()
+    screen_compile_group.add_argument("--dynamic-screen", action="store_true", help="Compile only single-token FA2 decode, keeping the original DynamicCache")
+    screen_compile_group.add_argument("--regional-screen", action="store_true", help="Compile only single-token post-attention MLP/residual region, preserving original FA2 and DynamicCache")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -428,9 +475,9 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    if args.dynamic_screen and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
-        parser.error("--dynamic-screen requires an FA2 screening comparison and --model")
-    if args.dynamic_screen and (args.unmark_cache_addresses or args.release_cache_storage):
+    if (args.dynamic_screen or args.regional_screen) and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
+        parser.error("Dynamic/Regional screening requires an FA2 screening comparison and --model")
+    if (args.dynamic_screen or args.regional_screen) and (args.unmark_cache_addresses or args.release_cache_storage):
         parser.error("DynamicCache must not use static-cache cleanup options")
     if args.release_cache_storage and not args.unmark_cache_addresses:
         parser.error("--release-cache-storage requires --unmark-cache-addresses")
