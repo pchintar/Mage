@@ -661,7 +661,7 @@ class MageFlowPipeline:
         self.device = device
 
     @classmethod
-    def from_pretrained(cls, repo_dir: str, device: str = "cuda"):
+    def from_pretrained(cls, repo_dir: str, device: str = "cuda", attn_type: str = "flash2"):
         """Load a Mage-Flow diffusers-style repo (``model_index.json`` +
         ``transformer/`` ``vae/`` ``scheduler/`` ``text_encoder/``).
 
@@ -669,7 +669,7 @@ class MageFlowPipeline:
         (e.g. ``"microsoft/Mage-Flow-4B"``), which is downloaded and cached
         automatically on first use.
         """
-        return cls(load_from_repo(repo_dir, device), device)
+        return cls(load_from_repo(repo_dir, device, attn_type=attn_type), device)
 
     def generate(self, prompts, **kw) -> list[Image.Image]:
         """Packed multi-resolution t2i. ``prompts`` is a list (or a single
@@ -722,7 +722,7 @@ def _resolve_repo_dir(repo_dir: str) -> str:
     return snapshot_download(repo_id=repo_dir)
 
 
-def load_from_repo(repo_dir: str, device: str = "cuda") -> MageFlowModel:
+def load_from_repo(repo_dir: str, device: str = "cuda", attn_type: str = "flash2") -> MageFlowModel:
     """Load a Mage-Flow diffusers-style repo (model_index.json + transformer/
     vae/ scheduler/). Transformer weights come from the bf16 safetensors;
     VAE + text encoder are built from the sources recorded in model_index.json.
@@ -751,6 +751,7 @@ def load_from_repo(repo_dir: str, device: str = "cuda") -> MageFlowModel:
         return p if os.path.isabs(p) else _safe_subpath(repo_dir, p)
 
     cfg = ModelConfig(
+        attn_type=attn_type,
         vae_path=_resolve(mi.get("_vae_source")),
         txt_enc_path=_resolve(mi.get("_text_encoder_path")),
         model_structure=structure,
