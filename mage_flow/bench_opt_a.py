@@ -108,7 +108,7 @@ def benchmark(args):
 
     def run(mode, capture=False):
         os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_c else str(mode)
-        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c else str(mode) if args.opt_b else "0"
+        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c else str(mode) if args.opt_b or args.opt_ab else "0"
         os.environ["MAGE_FLOW_OPT_C"] = str(mode) if args.opt_c else "0"
         events, outputs = [], []
 
@@ -167,6 +167,55 @@ def benchmark(args):
               "mae", np.abs(aa-bb).mean(), "psnr", float("inf") if mse == 0 else
               10 * np.log10(255**2 / mse))
 
+    if args.profile_stages:
+        # Separately synchronize stage boundaries for diagnostic wall times.
+        # This is NOT the uninstrumented latency benchmark above; all original
+        # pipeline calls (including mandatory content screening) still execute.
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        from collections import defaultdict
+        import mage_flow.pipeline as pipeline
+
+        durations = defaultdict(list)
+
+        def wrapper(original, label):
+            def call(*a, **kw):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                try:
+                    return original(*a, **kw)
+                finally:
+                    torch.cuda.synchronize()
+                    durations[label].append(1000 * (time.perf_counter() - t0))
+            return call
+
+        stages = {
+            "get_noise": "noise generation",
+            "encode_noise": "watermark noise encoding",
+            "_encode_texts_packed": "prompt encoding",
+            "_build_pack_ctx": "packing setup",
+            "_velocity": "denoising forward",
+            "_decode_one": "VAE decode and image conversion",
+        }
+        with ExitStack() as stack:
+            for attr, label in stages.items():
+                stack.enter_context(patch.object(pipeline, attr,
+                    wrapper(getattr(pipeline, attr), label)))
+            enc = pipe.model.txt_enc
+            stack.enter_context(patch.object(enc, "screen_text",
+                wrapper(enc.screen_text, "content screening")))
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            pipe.generate(prompts, **kw)
+            torch.cuda.synchronize()
+            total = 1000 * (time.perf_counter() - t0)
+        print("stage profile (synchronized diagnostic, ms):")
+        for label, vals in durations.items():
+            print(f"  {label}: {sum(vals):.3f} ({len(vals)} calls)")
+        other = total - sum(sum(v) for v in durations.values())
+        print(f"  other pipeline work + boundaries: {other:.3f}")
+        print(f"  diagnostic total: {total:.3f}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -174,6 +223,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
     group.add_argument("--opt-c", action="store_true", help="Compare A+B vs A+B+C (packed QKV)")
+    group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
+    parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
@@ -188,7 +239,7 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    print("comparison:", "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "baseline vs A")
-    smoke(args.opt_b, args.opt_c)
+    print("comparison:", "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
+    smoke(args.opt_b or args.opt_ab, args.opt_c)
     if args.model:
         benchmark(args)
