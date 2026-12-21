@@ -73,6 +73,7 @@ def benchmark(args):
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type=args.backend)
     transformer = pipe.model.transformer
     screening_test = args.opt_screen or args.opt_ab_screen
+    nonstatic_screen = args.dynamic_screen or args.regional_screen or args.fa2_sync
     if screening_test:
         from contextlib import contextmanager, ExitStack
         from unittest.mock import patch
@@ -89,13 +90,18 @@ def benchmark(args):
                                        options={"triton.cudagraphs": False})
         compile_screen = True
         print("Screening backend:", expected_impl, "cache:",
-              "original DynamicCache" if args.dynamic_screen or args.regional_screen else "StaticCache",
+              "original DynamicCache" if nonstatic_screen else "StaticCache",
               "fullgraph:", True if args.regional_screen else compile_config.fullgraph, flush=True)
         original_screen = enc.screen_text
         original_generate = hf.generate
         baseline_verdicts = {}
         baseline_tokens = {}
         compile_requests = [0]
+        sync_skips = [0]
+        if args.fa2_sync:
+            from transformers import modeling_flash_attention_utils as flash_utils
+            original_packed_check = flash_utils._is_packed_sequence
+            print("FA2 sync experiment: exact single-position packed-check simplification; no compilation", flush=True)
         original_get_compiled = hf.get_compiled_call
         if args.dynamic_screen:
             from functools import wraps
@@ -193,7 +199,7 @@ def benchmark(args):
 
                 def generate(*ga, **gkw):
                     nonlocal tokens
-                    if mode and not (args.dynamic_screen or args.regional_screen):
+                    if mode and not nonstatic_screen:
                         gkw.update(cache_implementation="static", disable_compile=not compile_screen,
                                    compile_config=compile_config if compile_screen else None)
                     out = original_generate(*ga, **gkw)
@@ -210,7 +216,22 @@ def benchmark(args):
                         elif mode and args.regional_screen:
                             for layer, wrapper in regional_wrappers:
                                 stack.enter_context(patch.object(layer, "forward", wrapper))
-                        elif not (args.dynamic_screen or args.regional_screen):
+                        elif mode and args.fa2_sync:
+                            def packed_check(position_ids, batch_size):
+                                # For a 1x1 integer tensor p, arange(1)+min(p)-p
+                                # is exactly zero. HF's packed predicate is false.
+                                # Every other shape/dtype uses the original path.
+                                if (isinstance(position_ids, torch.Tensor)
+                                        and position_ids.shape == (1, 1)
+                                        and position_ids.dtype == torch.int64
+                                        and batch_size == 1):
+                                    if capture:
+                                        assert not bool(original_packed_check(position_ids, batch_size))
+                                    sync_skips[0] += 1
+                                    return False
+                                return original_packed_check(position_ids, batch_size)
+                            stack.enter_context(patch.object(flash_utils, "_is_packed_sequence", packed_check))
+                        elif not nonstatic_screen:
                             stack.enter_context(patch.object(hf, "get_compiled_call", get_compiled))
                         if mode and args.unmark_cache_addresses:
                             stack.enter_context(patch.object(StaticLayer, "lazy_initialization", initialize_cache))
@@ -321,7 +342,7 @@ def benchmark(args):
             run(0)
         for _ in range(args.repeats):
             record(0)
-        if args.backend == "flash2" and not (args.dynamic_screen or args.regional_screen):
+        if args.backend == "flash2" and not nonstatic_screen:
             print("Checking eager FA2 static-cache correctness before compilation", flush=True)
             compile_screen = False
             try:
@@ -336,13 +357,18 @@ def benchmark(args):
                 compile_screen = True
         from torch._dynamo.utils import counters
         graphs_before = counters["stats"]["unique_graphs"]
-        print("Starting compiled screening correctness/compile run", flush=True)
+        print("Starting FA2 sync correctness run" if args.fa2_sync else
+              "Starting compiled screening correctness/compile run", flush=True)
         t0 = time.perf_counter()
         run(1, capture=True)
-        print("cold validation run ms:", (time.perf_counter()-t0)*1000,
-              "compiled call requests:", compile_requests[0], flush=True)
-        assert compile_requests[0] > 0, "No compiled decoding calls observed"
-        assert counters["stats"]["unique_graphs"] > graphs_before, "No new Dynamo graphs observed"
+        if args.fa2_sync:
+            print("Single-position predicates verified and skipped:", sync_skips[0], flush=True)
+            assert sync_skips[0] > 0, "No eligible FA2 checks observed"
+        else:
+            print("cold validation run ms:", (time.perf_counter()-t0)*1000,
+                  "compiled call requests:", compile_requests[0], flush=True)
+            assert compile_requests[0] > 0, "No compiled decoding calls observed"
+            assert counters["stats"]["unique_graphs"] > graphs_before, "No new Dynamo graphs observed"
         for _ in range(args.warmup):
             run(1)
         warmed_graphs = counters["stats"]["unique_graphs"]
@@ -353,7 +379,7 @@ def benchmark(args):
             print("New Dynamo graphs during timed candidate runs:", extra_graphs, flush=True)
             assert extra_graphs == 0, "Candidate still recompiling during timing; not a steady-state result"
         _, images_b, states_b = run(1, capture=True)
-        print("compiled screening token and verdict equality: True", flush=True)
+        print("screening token and verdict equality: True", flush=True)
         print("peak allocated delta MiB:",
               max(m[2] for m in results[1])-max(m[2] for m in results[0]),
               "peak reserved delta MiB:",
@@ -458,6 +484,7 @@ if __name__ == "__main__":
     screen_compile_group = parser.add_mutually_exclusive_group()
     screen_compile_group.add_argument("--dynamic-screen", action="store_true", help="Compile only single-token FA2 decode, keeping the original DynamicCache")
     screen_compile_group.add_argument("--regional-screen", action="store_true", help="Compile only single-token post-attention MLP/residual region, preserving original FA2 and DynamicCache")
+    screen_compile_group.add_argument("--fa2-sync", action="store_true", help="Eliminate only redundant 1x1 integer packed-position checks during FA2 screening")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--unmark-cache-addresses", action="store_true", help="Experimental request-local cache allocation without Dynamo static-address pinning")
     parser.add_argument("--release-cache-storage", action="store_true", help="Drop freshly initialized request cache tensor references after screening")
@@ -475,9 +502,9 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    if (args.dynamic_screen or args.regional_screen) and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
-        parser.error("Dynamic/Regional screening requires an FA2 screening comparison and --model")
-    if (args.dynamic_screen or args.regional_screen) and (args.unmark_cache_addresses or args.release_cache_storage):
+    if (args.dynamic_screen or args.regional_screen or args.fa2_sync) and not ((args.opt_screen or args.opt_ab_screen) and args.backend == "flash2" and args.model):
+        parser.error("This screening experiment requires an FA2 screening comparison and --model")
+    if (args.dynamic_screen or args.regional_screen or args.fa2_sync) and (args.unmark_cache_addresses or args.release_cache_storage):
         parser.error("DynamicCache must not use static-cache cleanup options")
     if args.release_cache_storage and not args.unmark_cache_addresses:
         parser.error("--release-cache-storage requires --unmark-cache-addresses")
