@@ -19,7 +19,7 @@ def main():
     scale = hd ** -0.5
 
     print("GPU:", torch.cuda.get_device_name(), "FA2 BF16 single-token GQA")
-    print("Match FA2's head_dim=128 split-K block geometry using 128-token buckets")
+    print("Match FA2 block geometry and dense kernel dispatch (separate device-side append)")
     lengths = (16, 127, 128, 1023, 1024, 1050, 2929, 2930, 2943,
                2944, 2955, 3071, 3072, 3100)
     groups = {}
@@ -34,8 +34,14 @@ def main():
         length.fill_(ns[0])
 
         def native():
-            return flash_attn_with_kvcache(q, kc, vc, k=k, v=v,
-                                          cache_seqlens=length, causal=True,
+            # FA2 v2.8.3 forces its split-K kernel when k/v append arguments
+            # are provided, even at lengths where dense FA2 uses regular
+            # attention. Append separately on device to preserve dispatch.
+            index = length.to(torch.int64)
+            kc.index_copy_(1, index, k)
+            vc.index_copy_(1, index, v)
+            return flash_attn_with_kvcache(q, kc, vc,
+                                          cache_seqlens=length + 1, causal=True,
                                           softmax_scale=scale)
 
         stream = torch.cuda.Stream()
