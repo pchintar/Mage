@@ -92,14 +92,6 @@ class MageFlow(nn.Module):
         self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(self.inner_dim, self.patch_size * self.patch_size * self.out_channels, bias=True)
 
-    @torch.no_grad()
-    def prepare_packed_qkv(self):
-        """Optional inference-only conversion; call after model.to(...)."""
-        if self.training:
-            raise RuntimeError("Packed QKV preparation requires eval mode")
-        for block in self.transformer_blocks:
-            block.attn.prepare_packed_qkv()
-
     def forward(
         self,
         img: Tensor,
@@ -133,10 +125,6 @@ class MageFlow(nn.Module):
             attention_kwargs = {**attention_kwargs, "packed_layout": packed_layout}
             if os.environ.get("MAGE_FLOW_OPT_B", "0") == "1" and img.dtype == torch.bfloat16:
                 attention_kwargs["fuse_modulation"] = True
-            if os.environ.get("MAGE_FLOW_OPT_C", "0") == "1":
-                attention_kwargs["packed_qkv"] = True
-            if os.environ.get("MAGE_FLOW_OPT_D", "0") == "1":
-                attention_kwargs["cache_sdpa_boundaries"] = True
         else:
             packed_layout = None
 
