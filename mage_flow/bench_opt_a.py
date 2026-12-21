@@ -27,17 +27,13 @@ def error(a, b):
 
 
 @torch.no_grad()
-def smoke(opt_b=False, opt_c=False, opt_d=False):
-    os.environ["MAGE_FLOW_OPT_D"] = "0"
+def smoke(opt_b=False):
     os.environ['MAGE_FLOW_OPT_B'] = '0'
-    os.environ['MAGE_FLOW_OPT_C'] = '0'
     torch.manual_seed(42)
     params = MageFlowParams(in_channels=128, out_channels=128, context_in_dim=256,
                             hidden_size=128, num_heads=2, depth=2,
                             axes_dim=[16, 24, 24], checkpoint=False)
     model = MageFlow(params).cuda().bfloat16().eval()
-    if opt_c:
-        model.prepare_packed_qkv()
     for shapes, tl in [([(1, 8, 8)], [17]),
                        ([(1, 8, 8), (1, 4, 12)], [17, 31])]:
         il = [f*h*w for f, h, w in shapes]
@@ -67,32 +63,6 @@ def smoke(opt_b=False, opt_c=False, opt_d=False):
             bm = error(b, c)
             print("smoke B", il, tl, bm, flush=True)
             assert bm["finite"] and bm["exact"], "Non-exact fused modulation smoke"
-        if opt_c:
-            os.environ["MAGE_FLOW_OPT_B"] = "1"
-            try:
-                c0 = model(**kw, packed_layout=layout)
-                os.environ["MAGE_FLOW_OPT_C"] = "1"
-                c1 = model(**kw, packed_layout=layout)
-            finally:
-                os.environ["MAGE_FLOW_OPT_B"] = "0"
-                os.environ["MAGE_FLOW_OPT_C"] = "0"
-            cm = error(c0, c1)
-            print("smoke C", il, tl, cm, flush=True)
-            assert cm["finite"], "Nonfinite packed QKV result"
-            if not cm["exact"]:
-                print("Warning: GEMM shape changed rounding; full benchmark is diagnostic only.")
-        if opt_d:
-            os.environ["MAGE_FLOW_OPT_B"] = "1"
-            try:
-                d0 = model(**kw, packed_layout=layout)
-                os.environ["MAGE_FLOW_OPT_D"] = "1"
-                d1 = model(**kw, packed_layout=layout)
-            finally:
-                os.environ["MAGE_FLOW_OPT_B"] = "0"
-                os.environ["MAGE_FLOW_OPT_D"] = "0"
-            dm = error(d0, d1)
-            print("smoke D", il, tl, dm, flush=True)
-            assert dm["finite"] and dm["exact"], "Non-exact SDPA metadata result"
         metrics = error(a, b)
         print("smoke", il, tl, metrics, flush=True)
         assert metrics["finite"] and metrics["exact"], "Non-exact smoke result"
@@ -102,14 +72,6 @@ def smoke(opt_b=False, opt_c=False, opt_d=False):
 def benchmark(args):
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type=args.backend)
     transformer = pipe.model.transformer
-    if args.opt_c:
-        torch.cuda.synchronize()
-        before = torch.cuda.memory_allocated()
-        t0 = time.perf_counter()
-        transformer.prepare_packed_qkv()
-        torch.cuda.synchronize()
-        print("packed QKV setup ms:", (time.perf_counter()-t0)*1000,
-              "resident delta MiB:", (torch.cuda.memory_allocated()-before)/2**20, flush=True)
     prompts = ["A mountain lake reflecting a clear blue sky"]
     heights, widths = [args.size], [args.size]
     if args.mixed:
@@ -120,10 +82,8 @@ def benchmark(args):
               seeds=list(range(42, 42 + len(prompts))), batch_cfg=not args.separate_cfg)
 
     def run(mode, capture=False):
-        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_c or args.opt_d else str(mode)
-        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c or args.opt_d else str(mode) if args.opt_b or args.opt_ab or args.opt_abd else "0"
-        os.environ["MAGE_FLOW_OPT_C"] = str(mode) if args.opt_c else "0"
-        os.environ["MAGE_FLOW_OPT_D"] = str(mode) if args.opt_d or args.opt_abd else "0"
+        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b else str(mode)
+        os.environ["MAGE_FLOW_OPT_B"] = str(mode) if args.opt_b or args.opt_ab else "0"
         events, outputs = [], []
 
         def pre(_m, _inp):
@@ -186,8 +146,8 @@ def benchmark(args):
               "mae", np.abs(aa-bb).mean(), "psnr", float("inf") if mse == 0 else
               10 * np.log10(255**2 / mse))
 
-    if args.opt_abd:
-        assert exact, "Cumulative A+B+D comparison is not bitwise exact"
+    if args.opt_ab:
+        assert exact, "Cumulative A+B comparison is not bitwise exact"
 
     if args.profile_stages:
         # Separately synchronize stage boundaries for diagnostic wall times.
@@ -244,10 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", default=None, help="HF checkpoint or local directory")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
-    group.add_argument("--opt-c", action="store_true", help="Compare A+B vs A+B+C (packed QKV)")
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
-    group.add_argument("--opt-abd", action="store_true", help="Compare original vs A+B+D directly (SDPA only)")
-    group.add_argument("--opt-d", action="store_true", help="Compare A+B vs A+B+D (cached SDPA host boundaries)")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
@@ -263,9 +220,7 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    if (args.opt_d or args.opt_abd) and args.backend != "sdpa":
-        parser.error("--opt-d and --opt-abd are specific to the SDPA backend")
-    print("comparison:", "original vs A+B+D" if args.opt_abd else "A+B vs A+B+D" if args.opt_d else "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
-    smoke(args.opt_b or args.opt_ab or args.opt_abd, args.opt_c, args.opt_d or args.opt_abd)
+    print("comparison:", "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
+    smoke(args.opt_b or args.opt_ab)
     if args.model:
         benchmark(args)
