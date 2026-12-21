@@ -27,7 +27,8 @@ def error(a, b):
 
 
 @torch.no_grad()
-def smoke(opt_b=False, opt_c=False):
+def smoke(opt_b=False, opt_c=False, opt_d=False):
+    os.environ["MAGE_FLOW_OPT_D"] = "0"
     os.environ['MAGE_FLOW_OPT_B'] = '0'
     os.environ['MAGE_FLOW_OPT_C'] = '0'
     torch.manual_seed(42)
@@ -80,6 +81,18 @@ def smoke(opt_b=False, opt_c=False):
             assert cm["finite"], "Nonfinite packed QKV result"
             if not cm["exact"]:
                 print("Warning: GEMM shape changed rounding; full benchmark is diagnostic only.")
+        if opt_d:
+            os.environ["MAGE_FLOW_OPT_B"] = "1"
+            try:
+                d0 = model(**kw, packed_layout=layout)
+                os.environ["MAGE_FLOW_OPT_D"] = "1"
+                d1 = model(**kw, packed_layout=layout)
+            finally:
+                os.environ["MAGE_FLOW_OPT_B"] = "0"
+                os.environ["MAGE_FLOW_OPT_D"] = "0"
+            dm = error(d0, d1)
+            print("smoke D", il, tl, dm, flush=True)
+            assert dm["finite"] and dm["exact"], "Non-exact SDPA metadata result"
         metrics = error(a, b)
         print("smoke", il, tl, metrics, flush=True)
         assert metrics["finite"] and metrics["exact"], "Non-exact smoke result"
@@ -107,9 +120,10 @@ def benchmark(args):
               seeds=list(range(42, 42 + len(prompts))), batch_cfg=not args.separate_cfg)
 
     def run(mode, capture=False):
-        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_c else str(mode)
-        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c else str(mode) if args.opt_b or args.opt_ab else "0"
+        os.environ["MAGE_FLOW_OPT_A"] = "1" if args.opt_b or args.opt_c or args.opt_d else str(mode)
+        os.environ["MAGE_FLOW_OPT_B"] = "1" if args.opt_c or args.opt_d else str(mode) if args.opt_b or args.opt_ab else "0"
         os.environ["MAGE_FLOW_OPT_C"] = str(mode) if args.opt_c else "0"
+        os.environ["MAGE_FLOW_OPT_D"] = str(mode) if args.opt_d else "0"
         events, outputs = [], []
 
         def pre(_m, _inp):
@@ -224,6 +238,7 @@ if __name__ == "__main__":
     group.add_argument("--opt-b", action="store_true", help="Compare A vs A+B (fused BF16 pointwise)")
     group.add_argument("--opt-c", action="store_true", help="Compare A+B vs A+B+C (packed QKV)")
     group.add_argument("--opt-ab", action="store_true", help="Compare original vs A+B directly")
+    group.add_argument("--opt-d", action="store_true", help="Compare A+B vs A+B+D (cached SDPA host boundaries)")
     parser.add_argument("--profile-stages", action="store_true", help="Additional synchronized pipeline stage timing")
     parser.add_argument("--backend", choices=["flash2", "sdpa", "flash4"], default="flash2")
     parser.add_argument("--size", type=int, default=1024)
@@ -239,7 +254,9 @@ if __name__ == "__main__":
     print(torch.__version__, torch.cuda.get_device_name(), torch.cuda.get_device_capability())
     print("attention backend:", args.backend)
     set_attn_backend(args.backend)
-    print("comparison:", "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
-    smoke(args.opt_b or args.opt_ab, args.opt_c)
+    if args.opt_d and args.backend != "sdpa":
+        parser.error("--opt-d is specific to the SDPA backend")
+    print("comparison:", "A+B vs A+B+D" if args.opt_d else "A+B vs A+B+C" if args.opt_c else "A vs A+B" if args.opt_b else "original vs A+B" if args.opt_ab else "baseline vs A")
+    smoke(args.opt_b or args.opt_ab, args.opt_c, args.opt_d)
     if args.model:
         benchmark(args)
