@@ -26,6 +26,7 @@ from PIL import Image
 from diffusers import FlowMatchEulerDiscreteScheduler
 
 from .models.mage_flow import MageFlowModel, ModelConfig
+from .models.modules.mage_layers import PackedLayout
 from .models.utils import PROMPT_TEMPLATE, get_noise, unpack
 from .models.modules.mage_text import make_refusal_image
 from .models.modules.mage_latent import encode_noise, resolve_gs_key
@@ -142,6 +143,8 @@ def _build_pack_ctx(img_ids, img_cu, img_shapes, img_lens, txt, txt_cu, txt_mask
     na = len(img_lens)
     ctx = {
         "na": na, "cfg": cfg, "renorm": renormalization, "batch_cfg": batch_cfg,
+        "opt_a": os.environ.get("MAGE_FLOW_OPT_A", "0") == "1",
+        "packed_layouts": {},
         "has_neg": neg_txt is not None,
         "img_ids": img_ids, "img_cu": img_cu, "img_shapes": img_shapes,
         "img_max": int(max(img_lens)),
@@ -187,8 +190,17 @@ def _velocity(transformer, img, ctx, sigma):
 
     def _fwd(x, n, img_ids, img_cu, img_max, img_shapes, txt, txt_ids, txt_cu, txt_mask, txt_max, vec):
         t_vec = torch.full((n,), sigma, dtype=x.dtype, device=dev)
+        kwargs = {}
+        if ctx["opt_a"] and not transformer.training and not torch.is_grad_enabled():
+            # Each CFG branch has distinct cumulative lengths. Context is scoped
+            # to one request, so object identity is stable over denoising steps.
+            key = (id(img_cu), id(txt_cu))
+            layouts = ctx["packed_layouts"]
+            if key not in layouts:
+                layouts[key] = PackedLayout.build(img_cu, txt_cu, x.shape[1], txt.shape[1])
+            kwargs["packed_layout"] = layouts[key]
         return transformer(img=x, txt=txt, timesteps=t_vec, img_shapes=img_shapes,
-                           img_cu_seqlens=img_cu, txt_cu_seqlens=txt_cu)
+                           img_cu_seqlens=img_cu, txt_cu_seqlens=txt_cu, **kwargs)
 
     if not ctx["has_neg"]:
         return _fwd(img, na, ctx["img_ids"], ctx["img_cu"], ctx["img_max"], ctx["img_shapes"],
