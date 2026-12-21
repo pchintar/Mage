@@ -97,14 +97,14 @@ class DecodeGraph:
                 attn = layer.self_attn
                 assert attn.head_dim == 128 and not attn.training
                 stack.enter_context(patch.object(attn, "forward", replacement(attn, kb, vb)))
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                decode()  # warmup writes the same logical slot as replay
-            torch.cuda.current_stream().wait_stream(stream)
+            # One shared non-default execution stream for BOTH benchmark modes.
+            # New streams per bucket can retain per-stream cuBLAS workspaces.
+            stream = torch.cuda.current_stream()
+            assert stream != torch.cuda.default_stream()
+            decode()  # warmup writes the same logical slot as replay
             torch.cuda.synchronize()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
+            with torch.cuda.graph(self.graph, stream=stream):
                 self.output = decode()
         self.captures += 1
         self.setup_ms += (time.perf_counter() - t) * 1000
@@ -162,6 +162,8 @@ def main():
     p.add_argument("--size", type=int, default=1024)
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--original-baseline", action="store_true",
+                   help="Compare original FA2 execution against A+B+sync+graph directly")
     p.add_argument("--prompt", default="A mountain lake reflecting a clear blue sky")
     args = p.parse_args()
     assert args.warmup >= 0 and args.repeats >= 1
@@ -177,10 +179,13 @@ def main():
     assert text.config._attn_implementation == "flash_attention_2"
     assert len(text.layers) == 36
     print("GPU:", torch.cuda.get_device_name(), "FA2:", flash_attn.__version__,
-          "baseline: A+B+FA2 sync; candidate: same plus request-local decoder graphs", flush=True)
+          "baseline:", "original FA2" if args.original_baseline else "A+B+FA2 sync",
+          "candidate: A+B+FA2 sync+request-local decoder graphs", flush=True)
     original_screen, original_generate = enc.screen_text, hf.generate
     original_check = flash_utils._is_packed_sequence
-    os.environ["MAGE_FLOW_OPT_A"] = os.environ["MAGE_FLOW_OPT_B"] = "1"
+    # Reuse rather than create CUDA streams per graph/request.
+    benchmark_stream = torch.cuda.Stream()
+    torch.cuda.synchronize()
 
     def packed_check(position_ids, batch_size):
         if (isinstance(position_ids, torch.Tensor) and position_ids.shape == (1, 1)
@@ -189,6 +194,12 @@ def main():
         return original_check(position_ids, batch_size)
 
     def run(candidate, validate=False):
+        with torch.cuda.stream(benchmark_stream):
+            return run_on_stream(candidate, validate)
+
+    def run_on_stream(candidate, validate=False):
+        optimized = candidate or not args.original_baseline
+        os.environ["MAGE_FLOW_OPT_A"] = os.environ["MAGE_FLOW_OPT_B"] = str(int(optimized))
         logits, tokens, verdicts, dit, stats, screen_ms = [], [], [], [], [], []
         def screened(prompt, *a, **kw):
             graph = DecodeGraph(text) if candidate else None
@@ -203,7 +214,8 @@ def main():
                 logits.append(out.logits.detach().cpu().clone())
             try:
                 with ExitStack() as stack:
-                    stack.enter_context(patch.object(flash_utils, "_is_packed_sequence", packed_check))
+                    if optimized:
+                        stack.enter_context(patch.object(flash_utils, "_is_packed_sequence", packed_check))
                     stack.enter_context(patch.object(hf, "generate", generate))
                     if graph is not None:
                         stack.enter_context(patch.object(text, "forward", graph.forward))
@@ -228,6 +240,7 @@ def main():
         torch.cuda.synchronize()
         gc.collect()
         torch.cuda.empty_cache()
+        resident_before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         def record_dit(_mod, _inp, out):
             dit.append(out.detach().cpu().clone())
@@ -244,9 +257,12 @@ def main():
         assert len(verdicts) == 1
         if candidate:
             assert stats and stats[0][1] > 0, "No decoder graph replays"
-        metrics = (ms, torch.cuda.max_memory_allocated()/2**20,
-                   torch.cuda.max_memory_reserved()/2**20)
-        print("graph", candidate, "validation", validate, "ms/allocated/reserved", metrics,
+        resident_after = torch.cuda.memory_allocated()
+        peak = torch.cuda.max_memory_allocated()
+        metrics = (ms, peak/2**20, torch.cuda.max_memory_reserved()/2**20,
+                   (peak-resident_before)/2**20, (resident_after-resident_before)/2**20)
+        print("graph", candidate, "validation", validate,
+              "ms/allocated/reserved/peak_delta/resident_delta", metrics,
               "screen_ms", screen_ms, "captures/replays/setup_ms", stats, flush=True)
         return metrics, (logits, tokens, verdicts, dit, [np.asarray(im).copy() for im in images])
 
@@ -263,16 +279,21 @@ def main():
     for _ in range(args.warmup):
         run(False)
         run(True)
+    torch.cuda.synchronize()
+    steady_resident = torch.cuda.memory_allocated()
     results = {False: [], True: []}
     for i in range(args.repeats):
         for candidate in ((False, True) if i % 2 == 0 else (True, False)):
             m, _ = run(candidate)
             results[candidate].append(m)
     med = {k: [statistics.median(col) for col in zip(*v)] for k,v in results.items()}
-    print("median ms/allocated/reserved:", med, flush=True)
+    resident_drift = (torch.cuda.memory_allocated()-steady_resident)/2**20
+    print("steady-state resident drift MiB:", resident_drift, flush=True)
+    print("median ms/allocated/reserved/peak_delta/resident_delta:", med, flush=True)
     print("speedup:", med[False][0]/med[True][0],
           "allocated delta MiB:", med[True][1]-med[False][1],
           "reserved delta MiB:", med[True][2]-med[False][2], flush=True)
+    assert resident_drift <= 1.0, "Persistent GPU allocations grew after warmup; investigate before accepting"
 
 
 if __name__ == "__main__":
