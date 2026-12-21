@@ -98,7 +98,7 @@ def benchmark(enc, prompt, warmup, repeats):
           max(m[1] for m in results[False]), flush=True)
 
 
-def benchmark_graph(enc, prompt, warmup, repeats):
+def benchmark_graph(enc, prompt, warmup, repeats, static_addresses=False):
     """Compare clean eager baseline with a warmed CUDA-graphs compile backend."""
     from transformers import CompileConfig
     from torch._dynamo.utils import counters
@@ -146,6 +146,16 @@ def benchmark_graph(enc, prompt, warmup, repeats):
     results = {False: [], True: []}
     for graph in (False, True):
         if graph:
+            if static_addresses:
+                # These frozen weights retain their storage for this isolated benchmark.
+                # Do not mark changing request tensors or mutable runtime buffers.
+                parameters = list(hf.parameters())
+                if any(p.requires_grad for p in parameters):
+                    raise RuntimeError("Static addresses require frozen model parameters")
+                for param in parameters:
+                    torch._dynamo.mark_static_address(param, guard=True)
+                print("marked frozen parameters:", len(parameters), "MiB:",
+                      sum(p.numel()*p.element_size() for p in parameters)/2**20, flush=True)
             print("Starting CUDA-graph compilation (cold cost measured separately)", flush=True)
             cold, verdict, b = run(True, capture=True)
             print("cold [ms, peak allocated MiB, peak reserved MiB, resident MiB]:", cold, flush=True)
@@ -187,14 +197,17 @@ def main():
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--all-prompts", action="store_true")
     p.add_argument("--graph", action="store_true", help="Experimental compiled CUDA graphs; baseline measured first")
+    p.add_argument("--static-addresses", action="store_true", help="Mark frozen parameters static for graph-only experiment")
     args = p.parse_args()
+    if args.static_addresses and not args.graph:
+        p.error("--static-addresses requires --graph")
     if args.warmup < 0 or args.repeats < 1:
         p.error("Require warmup >= 0, repeats >= 1")
     pipe = MageFlowPipeline.from_pretrained(args.model, device="cuda", attn_type="sdpa")
     if args.graph:
         if args.all_prompts:
             p.error("Graph diagnostic currently benchmarks one prompt per process")
-        benchmark_graph(pipe.model.txt_enc, PROMPTS[0], args.warmup, args.repeats)
+        benchmark_graph(pipe.model.txt_enc, PROMPTS[0], args.warmup, args.repeats, args.static_addresses)
     else:
         for prompt in PROMPTS if args.all_prompts else PROMPTS[:1]:
             benchmark(pipe.model.txt_enc, prompt, args.warmup, args.repeats)
