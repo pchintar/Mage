@@ -164,6 +164,8 @@ def main():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--original-baseline", action="store_true",
                    help="Compare original FA2 execution against A+B+sync+graph directly")
+    p.add_argument("--order", choices=("alternating", "baseline-first", "candidate-first"),
+                   default="alternating", help="Control validation, warmup and timed pair order")
     p.add_argument("--prompt", default="A mountain lake reflecting a clear blue sky")
     args = p.parse_args()
     assert args.warmup >= 0 and args.repeats >= 1
@@ -266,8 +268,12 @@ def main():
               "screen_ms", screen_ms, "captures/replays/setup_ms", stats, flush=True)
         return metrics, (logits, tokens, verdicts, dit, [np.asarray(im).copy() for im in images])
 
-    _, a = run(False, True)
-    _, b = run(True, True)
+    first_pair = (True, False) if args.order == "candidate-first" else (False, True)
+    print("order:", args.order, "prompt:", repr(args.prompt), flush=True)
+    validation = {}
+    for candidate in first_pair:
+        _, validation[candidate] = run(candidate, True)
+    a, b = validation.pop(False), validation.pop(True)
     for name, aa, bb in zip(("logits", "tokens", "verdict", "DiT", "image"), a, b):
         assert len(aa) == len(bb) and len(aa) > 0, name
         equal = all(torch.equal(x,y) if isinstance(x, torch.Tensor)
@@ -277,15 +283,28 @@ def main():
         assert equal, name + " mismatch; reject candidate"
     del a, b
     for _ in range(args.warmup):
-        run(False)
-        run(True)
+        for candidate in first_pair:
+            run(candidate)
     torch.cuda.synchronize()
     steady_resident = torch.cuda.memory_allocated()
     results = {False: [], True: []}
+    by_order = {"baseline-first": [], "candidate-first": []}
     for i in range(args.repeats):
-        for candidate in ((False, True) if i % 2 == 0 else (True, False)):
+        pair = first_pair if args.order != "alternating" or i % 2 == 0 else first_pair[::-1]
+        pair_ms = {}
+        for candidate in pair:
             m, _ = run(candidate)
             results[candidate].append(m)
+            pair_ms[candidate] = m[0]
+        label = "candidate-first" if pair[0] else "baseline-first"
+        by_order[label].append((pair_ms[False], pair_ms[True]))
+    for label, pairs in by_order.items():
+        if pairs:
+            base, opt = map(statistics.median, zip(*pairs))
+            print("timed pair order:", label, "pairs:", len(pairs),
+                  "baseline_ms:", base, "optimized_ms:", opt,
+                  "median paired speedup:", statistics.median(a/b for a,b in pairs),
+                  "latency reduction %:", 100*(1-opt/base), flush=True)
     med = {k: [statistics.median(col) for col in zip(*v)] for k,v in results.items()}
     resident_drift = (torch.cuda.memory_allocated()-steady_resident)/2**20
     print("steady-state resident drift MiB:", resident_drift, flush=True)
