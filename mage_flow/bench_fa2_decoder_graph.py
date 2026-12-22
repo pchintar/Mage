@@ -203,6 +203,7 @@ def main():
         optimized = candidate or not args.original_baseline
         os.environ["MAGE_FLOW_OPT_A"] = os.environ["MAGE_FLOW_OPT_B"] = str(int(optimized))
         logits, tokens, verdicts, dit, stats, screen_ms = [], [], [], [], [], []
+        screen_end = []
         def screened(prompt, *a, **kw):
             graph = DecodeGraph(text) if candidate else None
             before = torch.cuda.memory_allocated()
@@ -232,7 +233,12 @@ def main():
                     stats.append((graph.captures, graph.replays, graph.setup_ms))
                     graph.release_graph()
                     del graph
-                screen_ms.append((time.perf_counter()-t_screen)*1000)
+                # Time the actual post-screen generation interval separately.
+                # All mandatory policy checks still run on every request.
+                torch.cuda.synchronize()
+                boundary = time.perf_counter()
+                screen_ms.append((boundary-t_screen)*1000)
+                screen_end.append(boundary)
                 if validate:
                     print("post-screen allocated delta MiB:",
                           (torch.cuda.memory_allocated()-before)/2**20, flush=True)
@@ -255,17 +261,22 @@ def main():
             images = pipe.generate([args.prompt], heights=[args.size], widths=[args.size],
                                    seeds=[42], steps=4, cfg=1, batch_cfg=True)
         torch.cuda.synchronize()
-        ms = (time.perf_counter()-start)*1000
-        assert len(verdicts) == 1
+        end = time.perf_counter()
+        ms = (end-start)*1000
+        assert len(verdicts) == len(screen_end) == 1
+        assert not verdicts[0][0], "Benchmark prompt must pass the original content policy"
+        generation_ms = (end-screen_end[0])*1000
         if candidate:
             assert stats and stats[0][1] > 0, "No decoder graph replays"
         resident_after = torch.cuda.memory_allocated()
         peak = torch.cuda.max_memory_allocated()
         metrics = (ms, peak/2**20, torch.cuda.max_memory_reserved()/2**20,
-                   (peak-resident_before)/2**20, (resident_after-resident_before)/2**20)
+                   (peak-resident_before)/2**20, (resident_after-resident_before)/2**20,
+                   screen_ms[0], generation_ms)
         print("graph", candidate, "validation", validate,
-              "ms/allocated/reserved/peak_delta/resident_delta", metrics,
-              "screen_ms", screen_ms, "captures/replays/setup_ms", stats, flush=True)
+              "ms/allocated/reserved/peak_delta/resident_delta/screen_ms/generation_ms", metrics,
+              "screen_ms", screen_ms, "generation_ms", generation_ms,
+              "captures/replays/setup_ms", stats, flush=True)
         return metrics, (logits, tokens, verdicts, dit, [np.asarray(im).copy() for im in images])
 
     first_pair = (True, False) if args.order == "candidate-first" else (False, True)
@@ -308,7 +319,13 @@ def main():
     med = {k: [statistics.median(col) for col in zip(*v)] for k,v in results.items()}
     resident_drift = (torch.cuda.memory_allocated()-steady_resident)/2**20
     print("steady-state resident drift MiB:", resident_drift, flush=True)
-    print("median ms/allocated/reserved/peak_delta/resident_delta:", med, flush=True)
+    print("median ms/allocated/reserved/peak_delta/resident_delta/screen_ms/generation_ms:", med, flush=True)
+    for label, col in (("Full request (screening included)", 0),
+                       ("Mandatory screening", 5),
+                       ("Post-screen generation", 6)):
+        base, opt = med[False][col], med[True][col]
+        print(f"{label}: baseline={base:.3f} ms optimized={opt:.3f} ms "
+              f"reduction={100*(1-opt/base):.2f}% speedup={base/opt:.4f}x", flush=True)
     print("speedup:", med[False][0]/med[True][0],
           "allocated delta MiB:", med[True][1]-med[False][1],
           "reserved delta MiB:", med[True][2]-med[False][2], flush=True)
